@@ -35,10 +35,10 @@ from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
-    QDateEdit, QRadioButton, QButtonGroup, QGroupBox
+    QDateEdit, QRadioButton, QButtonGroup, QGroupBox, QSplitter
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
@@ -258,6 +258,39 @@ class ScheduleDot(QWidget):
             painter.drawEllipse(QRectF(cx - 0.6, cy - 0.8, 1.0, 1.0))
 
 
+SIZE_UNIT_CHOICES = ("Auto", "KB", "MB", "GB", "TB")
+_SIZE_FACTORS = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+ADDED_COL = 7
+
+
+def format_size_pair(done_bytes, total_bytes, unit="MB"):
+    """'done / total UNIT' for the Size column, or '-' when the total is unknown.
+    unit is one of SIZE_UNIT_CHOICES; 'Auto' picks the unit from the total."""
+    if total_bytes <= 0:
+        return "-"
+    if unit not in _SIZE_FACTORS:
+        unit = "KB"
+        for name in ("TB", "GB", "MB"):
+            if total_bytes >= _SIZE_FACTORS[name]:
+                unit = name
+                break
+    f = _SIZE_FACTORS[unit]
+    dec = 2 if unit in ("GB", "TB") else 1
+    return f"{done_bytes / f:.{dec}f} / {total_bytes / f:.{dec}f} {unit}"
+
+
+class BatchItem(QTreeWidgetItem):
+    """Top-level (parent) row. Sorts by its added timestamp when the Added
+    column is the sort column; child rows carry no date and keep their order."""
+    def __lt__(self, other):
+        tree = self.treeWidget()
+        if tree is not None and tree.sortColumn() == ADDED_COL:
+            a = self.data(ADDED_COL, Qt.ItemDataRole.UserRole) or 0.0
+            b = other.data(ADDED_COL, Qt.ItemDataRole.UserRole) or 0.0
+            return a < b
+        return super().__lt__(other)
+
+
 class ModernTaskDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -374,6 +407,7 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 bar_y = rect.y() + (rect.height() - bar_h) / 2
                 bar_w = rect.width() - 8
                 bar_rect = QRectF(rect.x() + 4, bar_y, bar_w, bar_h)
+                light_fill = False
 
                 window_bg = option.palette.color(QPalette.ColorRole.Window)
                 is_dark = window_bg.lightness() < 128
@@ -398,17 +432,27 @@ class ModernTaskDelegate(QStyledItemDelegate):
                     is_error = "Error" in status or status == "Contains Errors"
                     is_done = status in ("Completed", "Extracted", "Extract Cancelled")
                     
-                    # Progress bar stays standard neutral/blue fill, or emerald on complete;
-                    # violet while extracting so it reads differently from a download.
+                    # Parent (batch/folder) rows use deep blue/green; child (file)
+                    # rows use light aqua/green so the two read differently.
+                    # Violet while extracting so it reads differently from a download.
+                    is_parent = item.parent() is None
+                    light_fill = False
                     if status == "Extracting...":
                         g_start, g_end = (QColor("#a78bfa"), QColor("#6d28d9")) if is_dark else (QColor("#7c3aed"), QColor("#5b21b6"))
                     elif is_done:
-                        g_start, g_end = (QColor("#22c55e"), QColor("#15803d")) if is_dark else (QColor("#16a34a"), QColor("#15803d"))
+                        if is_parent:
+                            g_start, g_end = QColor("#15803d"), QColor("#14532d")
+                        else:
+                            g_start, g_end = QColor("#86efac"), QColor("#4ade80")
+                            light_fill = True
                     elif is_error:
                         # Muted slate/amber fill on error so it doesn't scream red alongside the red error tag
                         g_start, g_end = (QColor("#64748b"), QColor("#475569")) if is_dark else (QColor("#94a3b8"), QColor("#64748b"))
+                    elif is_parent:
+                        g_start, g_end = QColor("#2563eb"), QColor("#1e3a8a")
                     else:
-                        g_start, g_end = (QColor("#38bdf8"), QColor("#1d4ed8")) if is_dark else (QColor("#0284c7"), QColor("#0369a1"))
+                        g_start, g_end = QColor("#67e8f9"), QColor("#22d3ee")
+                        light_fill = True
 
                     p_grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomRight())
                     p_grad.setColorAt(0, g_start)
@@ -430,7 +474,9 @@ class ModernTaskDelegate(QStyledItemDelegate):
                 painter.setFont(font)
                 
                 # Text contrast logic based on fill width
-                if fill_w > bar_w * 0.4:
+                if light_fill and fill_w > bar_w * 0.4:
+                    text_color = QColor("#0f172a")
+                elif fill_w > bar_w * 0.4:
                     text_color = QColor("#ffffff")
                 else:
                     text_color = QColor("#ffffff") if is_dark else QColor("#1e293b")
@@ -963,6 +1009,9 @@ class DownloadTask:
         # Stable per-instance id: survives restart (persisted) and uniquely
         # identifies this task even when two tasks share the same link.
         self.uid = uuid.uuid4().hex
+        # When the task was queued (epoch seconds); 0 for history saved before
+        # this was recorded. Shown on the parent row's "Added" column.
+        self.added_at = time.time()
         self.status = "Queued"
         self.progress = 0.0
         self.speed = 0.0
@@ -992,6 +1041,7 @@ class DownloadTask:
     def to_dict(self):
         return {
             "uid": self.uid,
+            "added_at": self.added_at,
             "link": self.link,
             "base_save_dir": self.base_save_dir,
             "folder_name": self.folder_name,
@@ -1020,6 +1070,7 @@ class DownloadTask:
         # history without one keeps the freshly generated uid.
         if data.get("uid"):
             task.uid = data["uid"]
+        task.added_at = data.get("added_at", 0.0)
         task.downloaded_bytes = data.get("downloaded_bytes", 0)
         task.total_bytes = data.get("total_bytes", 0)
         task.progress = data.get("progress", 0.0)
@@ -1217,9 +1268,6 @@ class MainWindow(QMainWindow):
         main_layout.setSpacing(6)
 
         # 1. TOP BENTO GRID: INGESTION HERO & STATUS
-        top_grid = QHBoxLayout()
-        top_grid.setSpacing(8)
-
         # Left Bento Card: Target Directory & Quick Ingest
         left_card = QFrame()
         left_card.setObjectName("bentoCard")
@@ -1267,7 +1315,12 @@ class MainWindow(QMainWindow):
         dir_row.addWidget(add_btn)
 
         left_layout.addLayout(dir_row)
-        top_grid.addWidget(left_card, stretch=65)
+        # A splitter (not fixed stretches) so the Live Status card can be
+        # dragged wider to show more of the speed graph.
+        top_grid = QSplitter(Qt.Orientation.Horizontal)
+        top_grid.setChildrenCollapsible(False)
+        top_grid.setHandleWidth(8)
+        top_grid.addWidget(left_card)
 
         # Right Bento Card: Global Status & Stats
         right_card = QFrame()
@@ -1294,7 +1347,8 @@ class MainWindow(QMainWindow):
         status_header.addWidget(self.global_speed_label)
         right_layout.addLayout(status_header)
 
-        self.speed_graph = LiveSpeedGraph(max_points=35)
+        # Samples arrive every 500 ms, so 120 points is about the last minute.
+        self.speed_graph = LiveSpeedGraph(max_points=120)
         self.speed_graph.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         right_layout.addWidget(self.speed_graph, stretch=1)
 
@@ -1325,14 +1379,26 @@ class MainWindow(QMainWindow):
         stats_grid.addWidget(stat_done_lbl, 1, 2)
 
         right_layout.addLayout(stats_grid)
-        top_grid.addWidget(right_card, stretch=35)
+        top_grid.addWidget(right_card)
+        top_grid.setStretchFactor(0, 65)
+        top_grid.setStretchFactor(1, 35)
+        top_grid.setSizes([650, 350])
 
-        main_layout.addLayout(top_grid, stretch=0)
+        main_layout.addWidget(top_grid, stretch=0)
 
         # 2. MAIN QUEUE TREE
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        self.tree.setColumnCount(8)
+        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size", "Added"])
+        self.size_unit = self.settings.get("size_unit", "MB")
+        if self.size_unit not in SIZE_UNIT_CHOICES:
+            self.size_unit = "MB"
+        self._added_sort_order = Qt.SortOrder.DescendingOrder
+        self.tree.header().setSectionsClickable(True)
+        self.tree.header().sectionClicked.connect(self.on_header_clicked)
+        self.tree.header().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.header().customContextMenuRequested.connect(self.show_header_menu)
+        self.tree.header().setToolTip("Right-click for Size units. Click \"Added\" to sort by date added.")
 
         self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
         
@@ -1344,7 +1410,9 @@ class MainWindow(QMainWindow):
         self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        
+        self.tree.header().setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
+        self.tree.setColumnWidth(7, 130)
+
         saved_widths = self.settings.get("column_widths", {})
         if saved_widths:
             for i in range(self.tree.columnCount()):
@@ -1504,13 +1572,40 @@ class MainWindow(QMainWindow):
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
 
+    def on_header_clicked(self, section):
+        if section != ADDED_COL:
+            return
+        self._added_sort_order = (Qt.SortOrder.AscendingOrder
+                                  if self._added_sort_order == Qt.SortOrder.DescendingOrder
+                                  else Qt.SortOrder.DescendingOrder)
+        self.tree.sortItems(ADDED_COL, self._added_sort_order)
+
+    def show_header_menu(self, position):
+        header = self.tree.header()
+        menu = QMenu(self)
+        size_menu = menu.addMenu("Size unit")
+        group = QActionGroup(size_menu)
+        for unit in SIZE_UNIT_CHOICES:
+            act = size_menu.addAction(unit)
+            act.setCheckable(True)
+            act.setChecked(unit == self.size_unit)
+            group.addAction(act)
+            act.triggered.connect(lambda _checked=False, u=unit: self.set_size_unit(u))
+        menu.exec(header.mapToGlobal(position))
+
+    def set_size_unit(self, unit):
+        self.size_unit = unit
+        self.settings["size_unit"] = unit
+        save_settings(self.settings)
+        self.update_ui()
+
     def get_or_create_batch_item(self, folder_name):
         for i in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(i)
             if item.text(0) == folder_name:
                 return item
 
-        batch_item = QTreeWidgetItem(self.tree)
+        batch_item = BatchItem(self.tree)
         batch_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         batch_item.setText(0, folder_name)
         batch_item.setCheckState(1, Qt.CheckState.Unchecked)
@@ -2559,10 +2654,8 @@ class MainWindow(QMainWindow):
             else:
                 prog_str = f"{task.progress:.1f}%" if task.status not in ("Extracted", "Extract Error") else "-"
             speed_str = f"{task.speed:.2f} MB/s" if task.status == "Downloading" else "-"
-            size_mb = task.total_bytes / (1024*1024)
-            dl_mb = task.downloaded_bytes / (1024*1024)
-            size_str = f"{dl_mb:.1f} / {size_mb:.1f} MB" if task.total_bytes > 0 else "-"
-            
+            size_str = format_size_pair(task.downloaded_bytes, task.total_bytes, self.size_unit)
+
             eta_str = "-"
             if task.status == "Downloading" and task.speed > 0 and task.total_bytes > 0:
                 remaining_bytes = task.total_bytes - task.downloaded_bytes
@@ -2674,10 +2767,13 @@ class MainWindow(QMainWindow):
                 prog = sum(known) / len(known) if known else 0.0
                 prog_str = f"{prog:.1f}%" if known else "-"
             speed_str = f"{total_speed:.2f} MB/s" if total_speed > 0 else "-"
-            size_mb = total_size / (1024*1024)
-            dl_mb = total_dl / (1024*1024)
-            size_str = f"{dl_mb:.1f} / {size_mb:.1f} MB" if total_size > 0 else "-"
-            
+            size_str = format_size_pair(total_dl, total_size, self.size_unit)
+            added = [t.added_at for t in self.tasks
+                     if t.folder_name == batch_item.text(0) and getattr(t, 'added_at', 0)]
+            added_ts = min(added) if added else 0.0
+            batch_item.setText(ADDED_COL, _dt.datetime.fromtimestamp(added_ts).strftime("%Y-%m-%d %H:%M") if added_ts else "-")
+            batch_item.setData(ADDED_COL, Qt.ItemDataRole.UserRole, added_ts)
+
             eta_str = "-"
             if any_downloading and total_speed > 0 and total_size > 0:
                 largest_known_size = 0

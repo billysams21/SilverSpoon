@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -147,20 +148,32 @@ class TurnstileSolver:
             self._browser = None
             self._tab = None
 
-    async def _ensure_browser(self):
-        if self._browser is not None:
-            return
-        candidates = find_browsers()
-        if not candidates:
-            raise RuntimeError(
-                "Bundled Playwright Chromium was not found. Reinstall "
-                "SilverSpoon and keep the playwright-chromium folder beside the executable."
-            )
-        os.makedirs(self._profile_dir, exist_ok=True)
-        last_err = None
-        for bp in candidates:
+    # Edge/Chrome sometimes take longer than nodriver waits for to open their
+    # debugging port ("Failed to connect to browser"). It is intermittent, so
+    # retry before giving up on a browser.
+    LAUNCH_TRIES = 3
+
+    def _kill_stray_browsers(self):
+        """Kill browser processes still holding this solver's profile folder
+        (a failed start leaves one running, which makes the next start fail)."""
+        marker = os.path.basename(os.path.normpath(self._profile_dir))
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command",
+                     "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "
+                     f"'*{marker}*' -and $_.Name -match 'msedge|chrome' }} | "
+                     "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                    capture_output=True, timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                subprocess.run(["pkill", "-f", marker], capture_output=True, timeout=10)
+        except Exception as e:
+            logger.warning("TurnstileSolver: could not clean up stray browser processes: %s", e)
+
+    async def _start_with_retries(self, bp):
+        for attempt in range(1, self.LAUNCH_TRIES + 1):
             try:
-                logger.info("TurnstileSolver: starting browser %s", bp)
                 self._browser = await nodriver.start(
                     headless=False,
                     browser_executable_path=bp,
@@ -181,6 +194,32 @@ class TurnstileSolver:
                     ],
                 )
                 self._tab = await self._browser.get("about:blank")
+                return
+            except Exception as e:
+                self._browser = None
+                self._tab = None
+                await asyncio.get_running_loop().run_in_executor(None, self._kill_stray_browsers)
+                if attempt == self.LAUNCH_TRIES:
+                    raise
+                logger.warning("TurnstileSolver: start attempt %s/%s failed (%s); retrying",
+                               attempt, self.LAUNCH_TRIES, e)
+                await asyncio.sleep(1)
+
+    async def _ensure_browser(self):
+        if self._browser is not None:
+            return
+        candidates = find_browsers()
+        if not candidates:
+            raise RuntimeError(
+                "Bundled Playwright Chromium was not found. Reinstall "
+                "SilverSpoon and keep the playwright-chromium folder beside the executable."
+            )
+        os.makedirs(self._profile_dir, exist_ok=True)
+        last_err = None
+        for bp in candidates:
+            try:
+                logger.info("TurnstileSolver: starting browser %s", bp)
+                await self._start_with_retries(bp)
                 await self._tab.send(cdp.page.add_script_to_evaluate_on_new_document(
                     """(() => {
                         Object.defineProperty(window, 'open', {
@@ -216,7 +255,11 @@ class TurnstileSolver:
                 last_err = e
                 logger.warning("TurnstileSolver: %s failed: %s", bp, e)
                 self._browser = None
-        raise RuntimeError(f"No candidate browser could start. Last error: {last_err}")
+        detail = [ln.strip() for ln in str(last_err or "").splitlines()
+                  if ln.strip() and set(ln.strip()) != {"-"}]
+        raise RuntimeError(
+            "Couldn't start the CAPTCHA browser. Close all Edge/Chrome windows and retry, "
+            f"or turn on Settings > Show solver browser. (Last error: {detail[0] if detail else 'unknown'})")
 
     async def _navigate(self, link, referrer=None):
         if self._tab is None:
@@ -298,8 +341,79 @@ class TurnstileSolver:
         if self._notify:
             self._notify(False)
 
+    # FuckingFast's current page has no Turnstile widget to wait for: DOWNLOAD
+    # is an htmx link (hx-post="/f/<id>/go") and the answer arrives as an
+    # HX-Redirect header on that request. This records the header and cancels
+    # htmx's own redirect so the solver browser never starts downloading the file.
+    _FF_HOOK_JS = """
+        (() => {
+            if (window.__ff) return 'already';
+            window.__ff = {redirect: null, status: null, body: '', responses: 0};
+            const onLoad = e => {
+                const x = e.detail && e.detail.xhr;
+                if (!x) return;
+                window.__ff.responses++;
+                window.__ff.status = x.status;
+                window.__ff.body = String(x.responseText || '').slice(0, 200);
+                const h = x.getResponseHeader('HX-Redirect');
+                if (h) { window.__ff.redirect = h; e.preventDefault(); }
+            };
+            for (const name of ['htmx:beforeOnLoad', 'htmx:before-on-load'])
+                document.addEventListener(name, onLoad, true);
+            return 'ok';
+        })()
+    """
+
+    async def _click_fuckingfast_download(self, link, tab):
+        waited = self.TOKEN_TIMEOUT * self.MAX_ATTEMPTS + self.USER_SOLVE_TIME
+        state = {}
+        for attempt in range(self.MAX_ATTEMPTS):
+            last = attempt == self.MAX_ATTEMPTS - 1
+            if attempt:
+                logger.warning("TurnstileSolver (FuckingFast): no link yet; reloading the page")
+                self._tab = None
+                tab = await self._navigate(link)
+            await tab.evaluate(self._FF_HOOK_JS, return_by_value=True)
+            if last:
+                # Last attempt: show the window so the user can click too.
+                await self._ask_user(tab)
+            wait = self.TOKEN_TIMEOUT + (self.USER_SOLVE_TIME if last else 0)
+            clicks = 0
+            for i in range(wait):
+                if self._stop_requested:
+                    raise RuntimeError("Solver stopped while waiting for the download link.")
+                # The page's first click only opens an ad (popups are blocked
+                # here); click again every few seconds until the link arrives.
+                if clicks < 3 and i % 5 == 0:
+                    try:
+                        button = await tab.select('a[hx-post*="/go"]', timeout=3)
+                        await button.click()
+                        clicks += 1
+                        logger.info("TurnstileSolver (FuckingFast): clicked DOWNLOAD (%s)", clicks)
+                    except Exception as e:
+                        logger.warning("TurnstileSolver (FuckingFast): could not click DOWNLOAD: %s", e)
+                try:
+                    raw = await asyncio.wait_for(tab.evaluate(
+                        "JSON.stringify(window.__ff || null)", return_by_value=True), timeout=2.0)
+                    state = json.loads(raw) if isinstance(raw, str) else {}
+                except Exception:
+                    state = {}
+                if state and state.get("redirect"):
+                    logger.info("TurnstileSolver (FuckingFast): got the download link after %ss", i + 1)
+                    await self._user_done(tab)
+                    return urllib.parse.urljoin(link, state["redirect"])
+                await asyncio.sleep(1)
+        raise RuntimeError(
+            f"FuckingFast did not return a download link after {waited} seconds "
+            f"(last response: HTTP {(state or {}).get('status')}). "
+            "The page's check may not have been completed in the browser window.")
+
     async def _resolve_fuckingfast_async(self, link, tab):
         file_id = link.split("/")[-1].split("#")[0]
+        has_button = await tab.evaluate(
+            "JSON.stringify(!!document.querySelector('a[hx-post*=\"/go\"]'))", return_by_value=True)
+        if has_button == "true":
+            return await self._click_fuckingfast_download(link, tab)
         challenge_state = await tab.evaluate(
             "JSON.stringify({token:window.turnstileToken||"
             "document.querySelector('[name=\"cf-turnstile-response\"]')?.value||'',"

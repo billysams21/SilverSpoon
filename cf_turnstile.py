@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
+def _unwrap_remote(raw):
+    """Newer nodriver versions return a RemoteObject (or a (RemoteObject,
+    exception) tuple) from tab.evaluate instead of the plain value."""
+    if isinstance(raw, tuple) and raw:
+        raw = raw[0]
+    if raw is None or isinstance(raw, (str, int, float, bool, dict, list)):
+        return raw
+    val = getattr(raw, "value", None)
+    if val is None:
+        deep = getattr(raw, "deep_serialized_value", None)
+        val = getattr(deep, "value", None)
+    return val if val is not None else raw
+
+
+async def _evaluate(tab, *args, **kwargs):
+    return _unwrap_remote(await tab.evaluate(*args, **kwargs))
+
+
 def find_browsers():
     """Return the Playwright Chromium shipped beside the application, or fall back to system browsers during dev."""
     app_dir = (
@@ -251,7 +269,7 @@ class TurnstileSolver:
 
         try:
             page_url = await asyncio.wait_for(
-                tab.evaluate("JSON.stringify(location.href)", return_by_value=True),
+                _evaluate(tab, "JSON.stringify(location.href)", return_by_value=True),
                 timeout=5.0
             )
             page_url = json.loads(page_url) if isinstance(page_url, str) else str(page_url)
@@ -300,7 +318,7 @@ class TurnstileSolver:
 
     async def _resolve_fuckingfast_async(self, link, tab):
         file_id = link.split("/")[-1].split("#")[0]
-        challenge_state = await tab.evaluate(
+        challenge_state = await _evaluate(tab,
             "JSON.stringify({token:window.turnstileToken||"
             "document.querySelector('[name=\"cf-turnstile-response\"]')?.value||'',"
             "hasWidget:!!(document.querySelector('.cf-turnstile')||"
@@ -327,7 +345,7 @@ class TurnstileSolver:
                     if self._stop_requested:
                         raise RuntimeError("Solver stopped while waiting for token.")
                     try:
-                        raw = await asyncio.wait_for(tab.evaluate(
+                        raw = await asyncio.wait_for(_evaluate(tab,
                             "JSON.stringify(window.turnstileToken || "
                             "document.querySelector('[name=\"cf-turnstile-response\"]')?.value || null)",
                             return_by_value=True,
@@ -377,7 +395,7 @@ class TurnstileSolver:
             "bodyLen:t.length,bodyHead:t.substring(0,200)});})()"
         )
 
-        raw = await tab.evaluate(fetch_js, await_promise=True, return_by_value=True)
+        raw = await _evaluate(tab, fetch_js, await_promise=True, return_by_value=True)
 
         if isinstance(raw, dict):
             result = raw
@@ -485,7 +503,7 @@ class TurnstileSolver:
                 break
             await asyncio.sleep(1)
             try:
-                state = json.loads(await tab.evaluate(self._DATANODES_STEP_JS)) or {}
+                state = json.loads(await _evaluate(tab, self._DATANODES_STEP_JS)) or {}
             except Exception:
                 # Mid-navigation (step 1 submits a form); try again next tick.
                 continue
@@ -554,7 +572,7 @@ class TurnstileSolver:
             await asyncio.sleep(1)
             now = loop.time()
             try:
-                state = json.loads(await tab.evaluate(self._BZZHR_STATE_JS)) or {}
+                state = json.loads(await _evaluate(tab, self._BZZHR_STATE_JS)) or {}
             except Exception:
                 continue  # mid-navigation (the challenge reloads the page)
             if state.get("href"):
@@ -588,7 +606,7 @@ class TurnstileSolver:
         await self._user_done(tab)
         logger.info("TurnstileSolver (bzzhr): page ready; requesting download link")
 
-        raw = await tab.evaluate(
+        raw = await _evaluate(tab,
             "(async () => { const r = await fetch(" + json.dumps(href) + ", {headers: "
             "{'HX-Request': 'true', 'HX-Current-URL': location.href}, redirect: 'manual'});"
             " return JSON.stringify({status: r.status, hx: r.headers.get('HX-Redirect')}); })()",
@@ -629,7 +647,7 @@ class TurnstileSolver:
                     await self._user_done(self._tab)
                 self._notify, self._revealed = None, False
 
-            ua_raw = await tab.evaluate("JSON.stringify(navigator.userAgent)", return_by_value=True)
+            ua_raw = await _evaluate(tab, "JSON.stringify(navigator.userAgent)", return_by_value=True)
             user_agent = json.loads(ua_raw) if isinstance(ua_raw, str) else str(ua_raw)
 
             raw_cookies = await self._browser.cookies.get_all()

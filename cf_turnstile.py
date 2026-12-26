@@ -60,9 +60,13 @@ def find_browsers():
         shutil.which("msedge"),
         *(shutil.which(name) for name in (
             "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-            "brave-browser", "microsoft-edge", "microsoft-edge-stable",
+            # Arch's brave-bin and the Brave snap install `brave`; the .deb/.rpm
+            # packages install `brave-browser`.
+            "brave", "brave-browser", "microsoft-edge", "microsoft-edge-stable",
         )),
         "/snap/bin/chromium",
+        # Official Brave tarball installs live here without a PATH wrapper.
+        "/opt/brave.com/brave/brave",
     ]
     
     for path in system_paths:
@@ -153,8 +157,10 @@ class TurnstileSolver:
         candidates = find_browsers()
         if not candidates:
             raise RuntimeError(
-                "Bundled Playwright Chromium was not found. Reinstall "
-                "SilverSpoon and keep the playwright-chromium folder beside the executable."
+                "No Chromium-based browser was found. Install Google Chrome, "
+                "Chromium, Microsoft Edge or Brave, run "
+                "`python -m playwright install chromium`, or keep the "
+                "playwright-chromium folder beside the executable."
             )
         os.makedirs(self._profile_dir, exist_ok=True)
         last_err = None

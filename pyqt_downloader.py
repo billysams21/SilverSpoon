@@ -30,7 +30,7 @@ logging.basicConfig(
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QTextEdit, QTreeWidget,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QTextBrowser, QTreeWidget,
     QTreeWidgetItem, QHeaderView, QFileDialog, QAbstractItemView,
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
@@ -38,12 +38,14 @@ from PyQt6.QtWidgets import (
     QDateEdit, QRadioButton, QButtonGroup, QGroupBox
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QPixmap, QColor, QBrush,
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
-from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal, QLockFile
-from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
+from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal, QLockFile, QThread
+from theme_styles import (
+    DARK_THEME_QSS, LIGHT_THEME_QSS, NAVY_THEME_QSS, COFFEE_THEME_QSS, PLUM_THEME_QSS,
+)
 
 class LiveSpeedGraph(QWidget):
     def __init__(self, max_points=30, parent=None):
@@ -459,9 +461,11 @@ from providers import (
 )
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
+import weblinks
 
 CURRENT_VERSION = "v1.6.0"
 GITHUB_REPO = "billysams21/SilverSpoon"
+AVAILABLE_THEMES = ("Dark", "Light", "Navy", "Coffee", "Plum")
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -513,6 +517,8 @@ def save_settings(settings):
         logging.error("Failed to save settings: %s", e)
 
 def apply_theme(app, theme_name):
+    if theme_name not in AVAILABLE_THEMES:
+        theme_name = "Dark"
     if theme_name == "Dark":
         app.setStyle("Fusion")
         dark_palette = QPalette()
@@ -531,7 +537,7 @@ def apply_theme(app, theme_name):
         dark_palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
         app.setPalette(dark_palette)
         app.setStyleSheet(DARK_THEME_QSS)
-    else:
+    elif theme_name == "Light":
         app.setStyle("windowsvista" if sys.platform == "win32" else "Fusion")
         light_palette = QPalette()
         light_palette.setColor(QPalette.ColorRole.Window, QColor("#f6f8fa"))
@@ -549,6 +555,48 @@ def apply_theme(app, theme_name):
         light_palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
         app.setPalette(light_palette)
         app.setStyleSheet(LIGHT_THEME_QSS)
+    else:
+        themed_palettes = {
+            "Navy": {
+                "window": "#091525", "text": "#e8f2ff", "base": "#07111f",
+                "alternate": "#12243a", "tooltip": "#142a44",
+                "button": "#18314d", "button_text": "#c7d7ea",
+                "bright": "#fb7185", "accent": "#0ea5e9",
+                "qss": NAVY_THEME_QSS,
+            },
+            "Coffee": {
+                "window": "#21150e", "text": "#f3e6d5", "base": "#1a120d",
+                "alternate": "#302016", "tooltip": "#38261b",
+                "button": "#422d20", "button_text": "#ddcbb5",
+                "bright": "#f08080", "accent": "#cf8245",
+                "qss": COFFEE_THEME_QSS,
+            },
+            "Plum": {
+                "window": "#1d1022", "text": "#f4e9fa", "base": "#160d1a",
+                "alternate": "#2b1732", "tooltip": "#321b3b",
+                "button": "#3b2345", "button_text": "#dfcbea",
+                "bright": "#fb7185", "accent": "#a855f7",
+                "qss": PLUM_THEME_QSS,
+            },
+        }
+        colors = themed_palettes[theme_name]
+        app.setStyle("Fusion")
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.Base, QColor(colors["base"]))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(colors["alternate"]))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(colors["tooltip"]))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.Button, QColor(colors["button"]))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["button_text"]))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor(colors["bright"]))
+        palette.setColor(QPalette.ColorRole.Link, QColor(colors["accent"]))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["accent"]))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        app.setPalette(palette)
+        app.setStyleSheet(colors["qss"])
 
 def format_error_message(error, max_length=160):
     text = str(error).strip()
@@ -571,59 +619,171 @@ def format_error_message(error, max_length=160):
     return f"{error_type}: {text}"
 
 
-class WarningDialog(QDialog):
-    def __init__(self, settings, parent=None):
+class WebpageLinkScraperThread(QThread):
+    """Fetch a web page in the background and pull out supported links."""
+
+    links_found = pyqtSignal(list)
+    scrape_failed = pyqtSignal(str)
+
+    def __init__(self, target_url, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Welcome to SilverSpoon!")
-        self.setMinimumWidth(480)
-        self.settings = settings
-        
+        self.target_url = target_url
+
+    def run(self):
+        scraper = None
+        try:
+            scraper = curl_requests.Session(impersonate="chrome")
+            res = scraper.get(self.target_url, timeout=20)
+            if res.status_code != 200:
+                self.scrape_failed.emit(f"Server returned HTTP {res.status_code}")
+                return
+            self.links_found.emit(weblinks.supported_links_from_html(res.text))
+        except Exception as e:
+            self.scrape_failed.emit(str(e))
+        finally:
+            if scraper is not None:
+                try:
+                    scraper.close()
+                except Exception:
+                    pass
+
+
+class ButtonlessInfoDialog(QDialog):
+    """Simple rich-text dialog with no OK/Cancel buttons (close with the X)."""
+
+    def __init__(self, title, html, parent=None, minimum_width=600):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(minimum_width)
         layout = QVBoxLayout(self)
-        
-        # Shortcuts Section
-        shortcuts_label = QLabel("<b>Keyboard Shortcuts:</b>")
-        layout.addWidget(shortcuts_label)
-        
-        shortcuts_text = (
-            "<ul>"
-            "<li><b>[S] or [Space]</b>: Start / Resume selected downloads</li>"
-            "<li><b>[P] or [Space]</b>: Pause selected downloads</li>"
-            "<li><b>[C]</b>: Cancel selected downloads</li>"
-            "<li><b>[R]</b>: Retry failed downloads</li>"
-            "<li><b>[F]</b>: Force Redownload selected tasks</li>"
-            "<li><b>[Delete] or [Backspace]</b>: Delete selected tasks</li>"
-            "</ul>"
-        )
-        shortcuts_display = QLabel(shortcuts_text)
-        shortcuts_display.setTextFormat(Qt.TextFormat.RichText)
-        layout.addWidget(shortcuts_display)
-        
-        # Tips Section
-        tips_label = QLabel("<b>Tips & Troubleshooting:</b>")
-        layout.addWidget(tips_label)
-        
-        tips_box = QLabel(
-            "• <b>Slow Speeds:</b> If your download speed is too slow, try changing your DNS (e.g., Cloudflare 1.1.1.1 or Google 8.8.8.8) or enabling a VPN.<br>"
-            "• <b>CAPTCHA:</b> Cloudflare checks are solved automatically in the background. If a browser window pops up asking you to verify you're human, complete it and the download will continue."
-        )
-        tips_box.setTextFormat(Qt.TextFormat.RichText)
-        tips_box.setWordWrap(True)
-        tips_box.setStyleSheet("padding: 8px 10px; border: 1px solid #388bfd; border-radius: 6px; background-color: rgba(56, 139, 253, 0.1); font-size: 12px; line-height: 1.4;")
-        layout.addWidget(tips_box)
-        
-        # Don't show again checkbox
-        self.dont_show_checkbox = QCheckBox("Don't show this again")
-        layout.addWidget(self.dont_show_checkbox)
-        
-        # OK Button
-        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        btn_box.accepted.connect(self.accept)
+        layout.setContentsMargins(16, 14, 16, 14)
+        content = QTextBrowser()
+        content.setOpenExternalLinks(True)
+        content.setFrameShape(QFrame.Shape.NoFrame)
+        content.setHtml(html)
+        self.resize(minimum_width, 200)
+        layout.addWidget(content)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_height)
+
+    def _fit_height(self):
+        """Size the dialog to the rendered text once the viewport width is known."""
+        content = self.findChild(QTextBrowser)
+        if content is None:
+            return
+        chrome = self.height() - content.viewport().height()
+        document_height = content.document().size().height()
+        wanted = int(max(160, min(600, document_height + chrome + 6)))
+        if abs(wanted - self.height()) > 2:
+            self.resize(self.width(), wanted)
+
+
+class ChangelogDialog(QDialog):
+    """In-app viewer for the bundled CHANGELOG.md."""
+
+    def __init__(self, base_dir, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Release Notes - SilverSpoon")
+        self.resize(720, 560)
+        layout = QVBoxLayout(self)
+        changelog_path = os.path.join(base_dir, "CHANGELOG.md")
+        if os.path.exists(changelog_path):
+            try:
+                with open(changelog_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+            except Exception as e:
+                content = f"Failed to load CHANGELOG.md:\n{e}"
+        else:
+            content = "CHANGELOG.md was not included in this build."
+        text_edit = QTextEdit()
+        text_edit.setReadOnly(True)
+        text_edit.setMarkdown(content)
+        layout.addWidget(text_edit)
+        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
 
+
+class WarningDialog(QDialog):
+    """Quick-start tutorial shown on first launch (Help -> Tutorial)."""
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("SilverSpoon Tutorial")
+        self.setMinimumWidth(560)
+        self.resize(640, 620)
+        self.settings = settings
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        content = QTextEdit()
+        content.setReadOnly(True)
+        content.setHtml(
+            "<h2 align='center'>Welcome to SilverSpoon!</h2>"
+            "<p align='center'>Select downloads in the queue, then use the "
+            "toolbar or these shortcuts to manage them quickly.</p>"
+            "<h3>Keyboard Shortcuts</h3>"
+            "<table width='100%' cellspacing='4' cellpadding='3'>"
+            "<tr><td width='32%'><b>S / Space</b></td>"
+            "<td>Start or resume selected downloads</td></tr>"
+            "<tr><td><b>P / Space</b></td><td>Pause selected downloads</td></tr>"
+            "<tr><td><b>C</b></td><td>Cancel selected downloads</td></tr>"
+            "<tr><td><b>R</b></td><td>Retry failed downloads</td></tr>"
+            "<tr><td><b>F</b></td><td>Force-redownload selected tasks</td></tr>"
+            "<tr><td><b>Delete / Backspace</b></td>"
+            "<td>Delete selected tasks</td></tr>"
+            "</table>"
+            "<h3>Tips &amp; Troubleshooting</h3>"
+            "<p><b>Slow download speeds</b><br>Try a different DNS provider, "
+            "such as Cloudflare 1.1.1.1 or Google 8.8.8.8, or enable a VPN.</p>"
+            "<p><b>CAPTCHA prompts</b><br>Cloudflare checks are solved "
+            "automatically in the background. If a browser window appears, "
+            "complete the CAPTCHA so the download can continue.</p>"
+            "<p><b>Scanning a web page</b><br>Use <b>Scan Web Page</b> above "
+            "the link box, or <b>File &rarr; Import Links from Web Page...</b>, "
+            "to collect supported download links from a page.</p>"
+            "<p><b>Settings &amp; scheduling</b><br>Use <b>Tools &rarr; "
+            "Settings</b> for the save folder, connections per download and "
+            "auto-extract, and <b>Tools &rarr; Download Scheduler...</b> to "
+            "download during an off-peak window.</p>"
+            "<p><b>Reopening this tutorial</b><br>Open <b>Help &rarr; "
+            "Tutorial</b> at any time.</p>"
+        )
+        layout.addWidget(content, 1)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setFrameShadow(QFrame.Shadow.Sunken)
+        layout.addWidget(separator)
+
+        self.dont_show_checkbox = QCheckBox("Don't show this again")
+        self.dont_show_checkbox.setToolTip(
+            "You can reopen this tutorial at any time from Help → Tutorial.")
+        layout.addWidget(self.dont_show_checkbox)
+
+        close_hint = QLabel("Close this window with × when you are finished.")
+        close_hint.setAlignment(Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(close_hint)
+
+    def _sync_show_setting(self):
+        self.settings["show_warning_dialog"] = not self.dont_show_checkbox.isChecked()
+
     def accept(self):
-        if self.dont_show_checkbox.isChecked():
-            self.settings["show_warning_dialog"] = False
+        self._sync_show_setting()
         super().accept()
+
+    def reject(self):
+        self._sync_show_setting()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._sync_show_setting()
+        super().closeEvent(event)
+
 
 class SettingsDialog(QDialog):
     def __init__(self, current_settings, parent=None):
@@ -637,7 +797,7 @@ class SettingsDialog(QDialog):
         
         # Application Theme
         self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["Dark", "Light"])
+        self.theme_combo.addItems(list(AVAILABLE_THEMES))
         current_theme = self.current_settings.get("theme", "Dark")
         self.theme_combo.setCurrentText(current_theme)
         layout.addRow("Application Theme:", self.theme_combo)
@@ -1127,6 +1287,25 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._check_pending_update)
 
     def closeEvent(self, event):
+        scraper = getattr(self, "scraper_thread", None)
+        if scraper is not None and scraper.isRunning():
+            # A live QThread must not be destroyed with the window. Drop the
+            # pending result dialogs, keep the UI responsive until the fetch
+            # finishes (it times out on its own), then continue closing.
+            if getattr(self, "_waiting_for_scan", False):
+                event.ignore()
+                return
+            self._waiting_for_scan = True
+            for signal in (scraper.links_found, scraper.scrape_failed):
+                try:
+                    signal.disconnect()
+                except TypeError:
+                    pass
+            self.setEnabled(False)
+            while scraper.isRunning():
+                QApplication.processEvents()
+                scraper.wait(50)
+            self._waiting_for_scan = False
         save_history(self.tasks)
         col_widths = {}
         for i in range(self.tree.columnCount()):
@@ -1141,18 +1320,14 @@ class MainWindow(QMainWindow):
         menu_bar = self.menuBar()
 
         file_menu = menu_bar.addMenu("&File")
-        
+
         import_action = QAction("&Import Links from File...", self)
         import_action.triggered.connect(self.import_links_from_file)
         file_menu.addAction(import_action)
-        
-        settings_action = QAction("&Settings", self)
-        settings_action.triggered.connect(self.open_settings_dialog)
-        file_menu.addAction(settings_action)
 
-        schedule_action = QAction("&Download Scheduler...", self)
-        schedule_action.triggered.connect(self.open_queue_scheduler)
-        file_menu.addAction(schedule_action)
+        scan_page_action = QAction("Import Links from &Web Page...", self)
+        scan_page_action.triggered.connect(self.scan_web_page)
+        file_menu.addAction(scan_page_action)
 
         file_menu.addSeparator()
 
@@ -1161,51 +1336,71 @@ class MainWindow(QMainWindow):
         file_menu.addAction(exit_action)
 
         view_menu = menu_bar.addMenu("&View")
-        
-        self.theme_menu = view_menu.addMenu("&Theme")
-        self.theme_dark_action = QAction("Dark Theme", self, checkable=True)
-        self.theme_dark_action.triggered.connect(lambda: self.switch_theme("Dark"))
-        self.theme_light_action = QAction("Light Theme", self, checkable=True)
-        self.theme_light_action.triggered.connect(lambda: self.switch_theme("Light"))
-        self.theme_menu.addAction(self.theme_dark_action)
-        self.theme_menu.addAction(self.theme_light_action)
-        
+
+        self.theme_menu = view_menu.addMenu("&Themes")
+        self.theme_action_group = QActionGroup(self)
+        self.theme_action_group.setExclusive(True)
+        self.theme_actions = {}
+        for theme_name in AVAILABLE_THEMES:
+            action = QAction(theme_name, self, checkable=True)
+            action.triggered.connect(
+                lambda checked, name=theme_name: self.switch_theme(name)
+            )
+            self.theme_action_group.addAction(action)
+            self.theme_menu.addAction(action)
+            self.theme_actions[theme_name] = action
+
         current_theme = self.settings.get("theme", "Dark")
-        if current_theme == "Dark":
-            self.theme_dark_action.setChecked(True)
-        else:
-            self.theme_light_action.setChecked(True)
+        self.theme_actions.get(
+            current_theme, self.theme_actions["Dark"]
+        ).setChecked(True)
+
+        tools_menu = menu_bar.addMenu("&Tools")
+
+        settings_action = QAction("&Settings", self)
+        settings_action.triggered.connect(self.open_settings_dialog)
+        tools_menu.addAction(settings_action)
+
+        schedule_action = QAction("&Download Scheduler...", self)
+        schedule_action.triggered.connect(self.open_queue_scheduler)
+        tools_menu.addAction(schedule_action)
 
         help_menu = menu_bar.addMenu("&Help")
-        
-        github_action = QAction("&GitHub Repository", self)
-        github_action.triggered.connect(self.open_github_link)
-        help_menu.addAction(github_action)
-        
-        contact_action = QAction("&Contact Us", self)
-        contact_action.triggered.connect(self.open_contact_link)
-        help_menu.addAction(contact_action)
-        
+
+        tutorial_action = QAction("&Tutorial", self)
+        tutorial_action.triggered.connect(self.show_warning_dialog_manual)
+        help_menu.addAction(tutorial_action)
+
         contributing_action = QAction("C&ontributing Guide", self)
         contributing_action.triggered.connect(self.show_contributing_dialog)
         help_menu.addAction(contributing_action)
-        
+
         help_menu.addSeparator()
-        
-        welcome_action = QAction("&Welcome", self)
-        welcome_action.triggered.connect(self.show_warning_dialog_manual)
-        help_menu.addAction(welcome_action)
-        
+
+        github_action = QAction("&GitHub Repository", self)
+        github_action.triggered.connect(self.open_github_link)
+        help_menu.addAction(github_action)
+
+        contact_action = QAction("&Contact Us", self)
+        contact_action.triggered.connect(self.open_contact_link)
+        help_menu.addAction(contact_action)
+
+        help_menu.addSeparator()
+
         check_update_action = QAction("Check for &Updates...", self)
         check_update_action.triggered.connect(self.manual_update_check)
         help_menu.addAction(check_update_action)
 
+        changelog_action = QAction("Release &Notes / Changelog", self)
+        changelog_action.triggered.connect(self.show_changelog_dialog)
+        help_menu.addAction(changelog_action)
+
         about_menu = menu_bar.addMenu("&About")
-        
+
         about_action = QAction("&About SilverSpoon", self)
         about_action.triggered.connect(self.show_about_dialog)
         about_menu.addAction(about_action)
-        
+
         donate_action = QAction("&Donate", self)
         donate_action.triggered.connect(self.open_donate_link)
         about_menu.addAction(donate_action)
@@ -1234,6 +1429,12 @@ class MainWindow(QMainWindow):
         left_title.setObjectName("sectionTitle")
         left_header.addWidget(left_title)
         left_header.addStretch()
+
+        self.scan_webpage_btn = QPushButton("Scan Web Page")
+        self.scan_webpage_btn.setToolTip(
+            "Fetch a web page and extract supported download links from it.")
+        self.scan_webpage_btn.clicked.connect(self.scan_web_page)
+        left_header.addWidget(self.scan_webpage_btn)
 
         paste_btn = QPushButton("Paste Clipboard")
         paste_btn.clicked.connect(self.paste_from_clipboard)
@@ -1470,12 +1671,15 @@ class MainWindow(QMainWindow):
         return super().eventFilter(source, event)
 
     def switch_theme(self, theme_name):
+        if theme_name not in AVAILABLE_THEMES:
+            theme_name = "Dark"
         self.settings["theme"] = theme_name
         save_settings(self.settings)
         apply_theme(QApplication.instance(), theme_name)
-        if hasattr(self, 'theme_dark_action') and hasattr(self, 'theme_light_action'):
-            self.theme_dark_action.setChecked(theme_name == "Dark")
-            self.theme_light_action.setChecked(theme_name == "Light")
+        if hasattr(self, "theme_actions"):
+            self.theme_actions.get(
+                theme_name, self.theme_actions["Dark"]
+            ).setChecked(True)
 
     def show_tree_context_menu(self, position):
         item = self.tree.itemAt(position)
@@ -1654,47 +1858,43 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl("https://ko-fi.com/billysm23"))
 
     def show_contributing_dialog(self):
-        QMessageBox.information(self, "Contributing Guide",
+        html = (
             "<h3>Contributing to SilverSpoon</h3>"
-            "<p>We welcome contributions! Please see the <b>CONTRIBUTING.md</b> file in the repository for full details.</p>"
-            "<p><b>Quick Rules:</b></p>"
+            "<p>Contributions are welcome! The full guide is in the "
+            "<a href='https://github.com/billysams21/SilverSpoon/blob/dev/CONTRIBUTING.md'>"
+            "CONTRIBUTING.md</a> file.</p>"
+            "<p><b>Quick rules:</b></p>"
             "<ul>"
-            "<li>Always work on the <code>dev</code> branch.</li>"
+            "<li>Branch off <code>dev</code> and open a pull request against it.</li>"
             "<li>Carefully test your changes before submitting a PR.</li>"
-            "<li>Report bugs via the GitHub Issues tab.</li>"
+            "<li>Report bugs via the "
+            "<a href='https://github.com/billysams21/SilverSpoon/issues'>GitHub Issues</a> tab.</li>"
             "</ul>"
         )
+        ButtonlessInfoDialog("Contributing Guide", html, self).exec()
 
     def show_about_dialog(self):
-        QMessageBox.about(self, "About SilverSpoon",
+        html = (
             f"<h3>SilverSpoon {CURRENT_VERSION}</h3>"
-            "<p>A simple, fast bulk downloader for FuckingFast and DataNodes links developed by billysams21.</p>"
-            "<p>Select your links, paste them in, and hit Add!</p>"
-            "<p>Licensed under the GNU GPLv3.</p>"
-            "<hr>"
-            "<h4>Changelog (v1.6.0 - Short):</h4>"
-            "<ul>"
-            "<li><b>New:</b> Multi-connection downloads for direct links (Settings → Connections per Download).</li>"
-            "<li><b>New:</b> FileKeeper (<code>filekeeper.net</code>) and BZZHR (<code>bzzhr.to</code>) links are supported.</li>"
-            "<li><b>New:</b> Extraction progress bar, cancellable extraction, and a confirmation before re-extracting.</li>"
-            "<li><b>New:</b> Auto-extract skips archives that are already extracted.</li>"
-            "<li><b>New:</b> Any direct download link can be queued, not just FuckingFast/DataNodes.</li>"
-            "<li><b>New:</b> Updates download through the normal queue; install now or on next open.</li>"
-            "<li><b>New:</b> Only one copy of SilverSpoon runs at a time.</li>"
-            "<li><b>Fix:</b> DataNodes links work again with DataNodes' new two-step download page.</li>"
-            "<li><b>Fix:</b> A failed resolution no longer keeps re-spawning the browser.</li>"
-            "</ul>"
-            "<hr>"
-            "<h4>Changelog (v1.5.1 - Short):</h4>"
-            "<ul>"
-            "<li><b>New:</b> Added support for DataNodes (<code>datanodes.to</code>) links with auto Turnstile & countdown bypass.</li>"
-            "<li><b>New:</b> Smart URL and filename unquoting for clean batch folders and task names.</li>"
-            "<li><b>Fix:</b> Optimized executable build footprint, saving ~187 MB uncompressed.</li>"
-            "<li><b>Fix:</b> Build script safety to prevent binary lock errors during packaging.</li>"
-            "</ul>"
-            "<hr>"
-            "<p><i>See CHANGELOG.md for full details.</i></p>"
+            "<p>A simple, fast bulk downloader for FuckingFast, DataNodes, "
+            "FileKeeper and BZZHR links, plus any direct download URL.</p>"
+            "<p>Developed by billysams21 and contributors, and licensed under "
+            "the GNU GPLv3.</p>"
+            "<p>"
+            "<a href='https://github.com/billysams21/SilverSpoon'>GitHub repository</a>"
+            " &nbsp;&middot;&nbsp; "
+            "<a href='https://github.com/billysams21/SilverSpoon/issues'>Report an issue</a>"
+            " &nbsp;&middot;&nbsp; "
+            "<a href='https://github.com/billysams21/SilverSpoon/blob/main/CHANGELOG.md'>Changelog</a>"
+            "</p>"
+            "<p><small>Thanks to everyone who has contributed bug reports, "
+            "fixes and features, including the web page link scanner, "
+            "additional themes and the in-app changelog viewer.</small></p>"
         )
+        ButtonlessInfoDialog("About SilverSpoon", html, self).exec()
+
+    def show_changelog_dialog(self):
+        ChangelogDialog(self.base_dir, self).exec()
 
     def show_warning_dialog(self):
         dialog = WarningDialog(self.settings, self)
@@ -2221,6 +2421,90 @@ class MainWindow(QMainWindow):
                 self.text_links.setText(current_text + "\n" + text)
             else:
                 self.text_links.setText(text)
+
+    def scan_web_page(self, url=None):
+        """Ask for a page URL, fetch it in the background and list its links."""
+        if not isinstance(url, str) or not url:
+            default_url = ""
+            clipboard = QApplication.clipboard()
+            if clipboard:
+                match = re.search(r'https?://[^\s"<>]+', clipboard.text() or "")
+                if match:
+                    default_url = match.group(0).rstrip(".,;)]}'\"")
+            url, ok = QInputDialog.getText(
+                self, "Scan Web Page", "Web page URL:",
+                QLineEdit.EchoMode.Normal, default_url)
+            if not ok:
+                return
+        url = (url or "").strip()
+        if not re.match(r"^https?://", url, re.IGNORECASE):
+            QMessageBox.warning(
+                self, "Invalid URL",
+                "Enter a web page address starting with http:// or https://.")
+            return
+        thread = getattr(self, "scraper_thread", None)
+        if thread is not None and thread.isRunning():
+            return
+
+        self.scan_webpage_btn.setEnabled(False)
+        self.scan_webpage_btn.setText("Scanning...")
+        self.scraper_thread = WebpageLinkScraperThread(url, self)
+        self.scraper_thread.links_found.connect(self._process_scanned_web_links)
+        self.scraper_thread.scrape_failed.connect(self._on_web_scan_failed)
+        self.scraper_thread.finished.connect(self._reset_web_scan_button)
+        self.scraper_thread.start()
+
+    def _process_scanned_web_links(self, links):
+        links = list(dict.fromkeys(links))
+        if not links:
+            QMessageBox.information(
+                self, "Scan Web Page",
+                "No supported download links were found on that page.")
+            return
+        existing_text = self.text_links.toPlainText().strip()
+        existing_links = {
+            line.strip() for line in existing_text.splitlines() if line.strip()
+        }
+        new_links = [link for link in links if link not in existing_links]
+        if not new_links:
+            QMessageBox.information(
+                self, "Scan Web Page",
+                f"Found {len(links)} supported link(s), but they are already "
+                "in the link box.")
+            return
+        addition = "\n".join(new_links)
+        self.text_links.setPlainText(
+            addition if not existing_text else f"{existing_text}\n{addition}")
+        skipped = len(links) - len(new_links)
+        if skipped:
+            msg = (
+                f"Found {len(links)} supported link(s); {skipped} already in "
+                "the link box were skipped. Review the new links, then press "
+                "Add to Queue."
+            )
+        else:
+            msg = (
+                f"Found {len(new_links)} supported link(s). Review them in the "
+                "link box, then press Add to Queue."
+            )
+        QMessageBox.information(self, "Scan Web Page", msg)
+
+    def _on_web_scan_failed(self, error):
+        QMessageBox.warning(
+            self, "Web Page Scan Failed",
+            f"Could not scan that page:\n{error}")
+
+    def _reset_web_scan_button(self):
+        sender = self.sender()
+        if sender is not None and sender is not getattr(self, "scraper_thread", None):
+            sender.deleteLater()
+            return
+        self.scan_webpage_btn.setEnabled(True)
+        self.scan_webpage_btn.setText("Scan Web Page")
+        thread = getattr(self, "scraper_thread", None)
+        self.scraper_thread = None
+        if thread is not None:
+            thread.deleteLater()
 
     def add_links(self):
         text = self.text_links.toPlainText().strip()

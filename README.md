@@ -15,7 +15,7 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 ## Features
 
 **Downloading**
-* **Multi-Connection Downloads:** Direct links download over several parallel connections (default 4, `File -> Settings -> Connections per Download`; 1 turns it off). Each part is written straight into one file, and progress is saved beside it so pause and app restarts resume where every part stopped. Hosts that refuse extra connections are handled by carrying on with fewer.
+* **Multi-Connection Downloads:** Direct links download over several parallel connections (default 4, `Tools -> Settings -> Connections per Download`; 1 turns it off). Each part is written straight into one file, and progress is saved beside it so pause and app restarts resume where every part stopped. Hosts that refuse extra connections are handled by carrying on with fewer.
 * **Concurrent Queue:** Downloads several files at once (default 3, customizable in Settings) with a live global speed graph and per-file and per-batch ETAs.
 * **Pause, Resume & Retry:** Pause anytime, recover from network drops, or retry failed links; resumes use HTTP `Range` requests. Optional auto-retry (up to 3 times).
 * **Bandwidth Limiter:** A global speed limit in Settings reserves bandwidth for other apps.
@@ -23,7 +23,7 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 
 **Cloudflare & CAPTCHAs**
 * **Background Solver:** A Chromium browser (via `nodriver`) passes Cloudflare Turnstile checks automatically. It runs off-screen, so no window pops up for every link.
-* **Pops Up Only When Needed:** If a check wants a human click ("Verify you are human"), the browser window comes to the front, the task shows **Waiting for you to solve CAPTCHA**, and you get extra time to complete it; it hides again afterwards. `File -> Settings -> Show the CAPTCHA browser window` keeps it visible.
+* **Pops Up Only When Needed:** If a check wants a human click ("Verify you are human"), the browser window comes to the front, the task shows **Waiting for you to solve CAPTCHA**, and you get extra time to complete it; it hides again afterwards. `Tools -> Settings -> Show the CAPTCHA browser window` keeps it visible.
 * **Self-Healing:** A failed resolution closes the browser instead of reusing a broken one, so it never re-spawns endlessly.
 
 **Extraction**
@@ -39,7 +39,10 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 * **Single Instance:** Only one copy runs at a time, so two windows can't corrupt the shared queue.
 * **Auto-Updater (Windows):** New releases are added to your download queue; when one finishes, choose **Install now** or **Install on next open**.
 * **Diagnostics & Shortcuts:** Error tooltips, **Copy Error Details**, right-click actions (Extract Now, Open Folder, Retry, Force Redownload, scheduling) and keyboard shortcuts (`Space` to pause/resume, `Delete` to remove).
-* **Dark & Light Themes**, plus a lightweight **command-line** script.
+* **Five Themes:** Dark, Light, Navy, Coffee and Plum, with hover feedback on sortable headers.
+* **Web Page Link Scanner:** Point SilverSpoon at a download page and it extracts the supported host links for you.
+* **In-App Help & Changelog:** Reopen the Tutorial from Help, read release notes in-app, and use buttonless About/Contributing dialogs.
+* **Command-Line Script:** A lightweight CLI is still included.
 
 ## Requirements
 
@@ -72,7 +75,7 @@ python pyqt_downloader.py
 
 ![App Screenshot 1](assets/screenshot1.png)
 
-1. Click **Browse** to select your base save directory (or set a default in `File -> Settings`).
+1. Click **Browse** to select your base save directory (or set a default in `Tools -> Settings`).
 2. Open the game page and pick a mirror (FuckingFast, DataNodes, FileKeeper, or BZZHR on SteamRIP). Plain direct links from any other host can be pasted as-is.
 ![FitGirl 1](assets/fitgirl1.png)
 3. Copy the links you want to download.
@@ -85,7 +88,7 @@ python pyqt_downloader.py
 ![App Screenshot 3](assets/screenshot3.png)
 9. Use **Pause**, **Cancel** and **Start / Resume** to manage your selected downloads at any time. If the CAPTCHA browser pops up, complete the check and the download continues.
 
-### Useful Settings (`File -> Settings`)
+### Useful Settings (`Tools -> Settings`)
 * **Max Concurrent Downloads**: how many files download at once.
 * **Connections per Download**: parallel connections per file for direct links (1 = off).
 * **Global Bandwidth Limit**: total speed cap.
@@ -95,7 +98,7 @@ python pyqt_downloader.py
 ### Download Scheduler
 Queue your links, then let SilverSpoon download them automatically during a chosen window (e.g. off-peak hours):
 1. Add and select your links as usual, but leave them **paused/queued** (don't press Start).
-2. Open `File -> Download Scheduler` (or right-click one or more downloads and choose **Schedule download at specific interval** to schedule only those instead of the whole queue).
+2. Open `Tools -> Download Scheduler` (or right-click one or more downloads and choose **Schedule download at specific interval** to schedule only those instead of the whole queue).
 3. Set the **Start** and **End** times using the hour / minute / AM–PM dropdowns. If the end is earlier than the start, the window is treated as crossing midnight (e.g. `11:00 PM`–`5:00 AM`).
 4. Choose **Repeat weekly** (and pick the active days) or **Run once** on a specific date.
 5. *(Optional, Windows)* Tick **Wake the computer to run downloads** to register a Windows wake timer that powers the PC on and launches SilverSpoon when the window starts. Leave **Keep the computer awake** on so it doesn't sleep mid-download.

@@ -33,6 +33,7 @@ jobs:
           --add-binary "7z.exe;." --add-binary "7z.dll;."
           --add-data "SilverSpoon.ico;." --add-data "SilverSpoon.png;."
           --add-data "theme_assets;theme_assets"
+          --add-data "CHANGELOG.md;."
           --copy-metadata "curl_cffi"
           --exclude-module "cv2" --exclude-module "numpy"
           --exclude-module "matplotlib" --exclude-module "scipy"

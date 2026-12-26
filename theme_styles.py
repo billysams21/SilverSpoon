@@ -1,6 +1,7 @@
 # Design system themes and stylesheets for SilverSpoon (PyQt6)
 # Industrial / Swiss clean aesthetic with crisp, subtle borders and minimal rounding
 import os as _os
+import re as _re
 import sys as _sys
 
 # Support both dev (..\\theme_assets) and PyInstaller frozen (_MEIPASS/theme_assets)
@@ -217,6 +218,17 @@ QPushButton#darkRedBtn:hover {
     border-color: #942222;
 }
 
+QPushButton#primaryBtn:disabled,
+QPushButton#successBtn:disabled,
+QPushButton#warningBtn:disabled,
+QPushButton#dangerBtn:disabled,
+QPushButton#purpleBtn:disabled,
+QPushButton#darkRedBtn:disabled {
+    background-color: #12151a;
+    border-color: #1c2128;
+    color: #484f58;
+}
+
 /* Tree Widget / Task List */
 QTreeWidget {
     background-color: #101318;
@@ -253,6 +265,11 @@ QHeaderView::section {
     padding: 5px 8px;
     border: none;
     border-bottom: 1px solid #222731;
+}
+
+QHeaderView::section:hover {
+    background-color: #1c2128;
+    color: #c9d1d9;
 }
 
 /* CheckBox */
@@ -654,6 +671,17 @@ QPushButton#darkRedBtn:hover {
     background-color: #570918;
 }
 
+QPushButton#primaryBtn:disabled,
+QPushButton#successBtn:disabled,
+QPushButton#warningBtn:disabled,
+QPushButton#dangerBtn:disabled,
+QPushButton#purpleBtn:disabled,
+QPushButton#darkRedBtn:disabled {
+    background-color: #f6f8fa;
+    border-color: #e1e4e8;
+    color: #8c959f;
+}
+
 /* Tree Widget */
 QTreeWidget {
     background-color: #ffffff;
@@ -690,6 +718,11 @@ QHeaderView::section {
     padding: 5px 8px;
     border: none;
     border-bottom: 1px solid #d0d7de;
+}
+
+QHeaderView::section:hover {
+    background-color: #eaeef2;
+    color: #24292f;
 }
 
 /* CheckBox */
@@ -919,3 +952,58 @@ LIGHT_THEME_QSS = (
     .replace("__DOT_GREY__", _DOT_GREY)
 )
 
+
+def _recolor_qss(source, colors):
+    """Create a complete theme while retaining the shared widget styling."""
+    normalized = {key.lower(): value for key, value in colors.items()}
+    return _re.sub(
+        r"#[0-9a-fA-F]{6}",
+        lambda match: normalized.get(match.group(0).lower(), match.group(0)),
+        source,
+    )
+
+
+NAVY_THEME_QSS = _recolor_qss(DARK_THEME_QSS, {
+    "#0d0f12": "#07111f", "#0f1115": "#091525",
+    "#0d0f14": "#081321", "#14171d": "#0e1c30",
+    "#161922": "#12243a", "#1c212c": "#142a44",
+    "#1c222d": "#142942", "#21262d": "#18314d",
+    "#222731": "#1d3a59", "#2d3442": "#285078",
+    "#30363d": "#294b6c", "#c9d1d9": "#c7d7ea",
+    "#e6edf3": "#e8f2ff", "#f0f6fc": "#f5faff",
+    "#7d8590": "#8fa8c2", "#8b949e": "#91a9c1",
+    "#6e7681": "#7895b3", "#58a6ff": "#38bdf8",
+    "#1f6feb": "#0284c7", "#388bfd": "#0ea5e9",
+    "#3fb950": "#2dd4bf", "#238636": "#0f9f8f",
+    "#2ea043": "#14b8a6",
+})
+
+COFFEE_THEME_QSS = _recolor_qss(DARK_THEME_QSS, {
+    "#0d0f12": "#1a120d", "#0f1115": "#21150e",
+    "#0d0f14": "#1c130d", "#14171d": "#291b13",
+    "#161922": "#302016", "#1c212c": "#38261b",
+    "#1c222d": "#3a281d", "#21262d": "#422d20",
+    "#222731": "#4a3324", "#2d3442": "#62452f",
+    "#30363d": "#684b35", "#c9d1d9": "#ddcbb5",
+    "#e6edf3": "#f3e6d5", "#f0f6fc": "#fff7ed",
+    "#7d8590": "#b69a7c", "#8b949e": "#bda68e",
+    "#6e7681": "#a98b6d", "#58a6ff": "#e0a15f",
+    "#1f6feb": "#b86f35", "#388bfd": "#cf8245",
+    "#3fb950": "#9fbd68", "#238636": "#718f42",
+    "#2ea043": "#86a950",
+})
+
+PLUM_THEME_QSS = _recolor_qss(DARK_THEME_QSS, {
+    "#0d0f12": "#160d1a", "#0f1115": "#1d1022",
+    "#0d0f14": "#180e1d", "#14171d": "#25132b",
+    "#161922": "#2b1732", "#1c212c": "#321b3b",
+    "#1c222d": "#34203d", "#21262d": "#3b2345",
+    "#222731": "#4b2a55", "#2d3442": "#633873",
+    "#30363d": "#694078", "#c9d1d9": "#dfcbea",
+    "#e6edf3": "#f4e9fa", "#f0f6fc": "#fff7ff",
+    "#7d8590": "#b69ac2", "#8b949e": "#bea7c8",
+    "#6e7681": "#a98bb5", "#58a6ff": "#c084fc",
+    "#1f6feb": "#9333ea", "#388bfd": "#a855f7",
+    "#3fb950": "#a3d65c", "#238636": "#739b3c",
+    "#2ea043": "#8fbd4d",
+})

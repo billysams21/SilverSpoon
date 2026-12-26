@@ -459,12 +459,16 @@ from providers import (
 )
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
+import user_stats
 
 CURRENT_VERSION = "v1.6.0"
 GITHUB_REPO = "billysams21/SilverSpoon"
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
+
+def get_stats_path():
+    return os.path.expanduser("~/.silverspoon_stats.json")
 
 def load_settings():
     if sys.platform == "win32":
@@ -569,6 +573,99 @@ def format_error_message(error, max_length=160):
     if len(text) > max_length:
         text = text[:max_length].rstrip() + "..."
     return f"{error_type}: {text}"
+
+
+def format_byte_total(value):
+    """Human-readable lifetime total, e.g. '1.24 TB'."""
+    try:
+        value = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        value = 0
+    if value < 1024:
+        return f"{value} B"
+    for unit, factor in (("TB", 1024 ** 4), ("GB", 1024 ** 3),
+                         ("MB", 1024 ** 2), ("KB", 1024)):
+        if value >= factor or unit == "KB":
+            return f"{value / factor:.2f} {unit}"
+    return f"{value} B"
+
+
+class StatisticsDialog(QDialog):
+    """Lifetime download statistics plus settings/statistics backup tools."""
+
+    def __init__(self, stats, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Download Statistics")
+        self.setMinimumWidth(480)
+        self.stats = stats
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Lifetime totals for completed downloads. Totals are kept even "
+            "after the downloaded files are removed."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        self.total_label = QLabel()
+        self.count_label = QLabel()
+        self.first_label = QLabel()
+        self.last_label = QLabel()
+        form.addRow("Total downloaded:", self.total_label)
+        form.addRow("Completed downloads:", self.count_label)
+        form.addRow("First download:", self.first_label)
+        form.addRow("Most recent:", self.last_label)
+        layout.addLayout(form)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        backup_btn = button_box.addButton(
+            "Back Up Settings && Stats...",
+            QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        restore_btn = button_box.addButton(
+            "Restore Backup...",
+            QDialogButtonBox.ButtonRole.ActionRole,
+        )
+        backup_btn.clicked.connect(self._backup)
+        restore_btn.clicked.connect(self._restore)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+        self.refresh(stats)
+
+    def refresh(self, stats):
+        self.stats = user_stats.normalize_stats(stats)
+        self.total_label.setText(
+            format_byte_total(self.stats["total_downloaded_bytes"]))
+        self.count_label.setText(str(self.stats["completed_downloads"]))
+        self.first_label.setText(self._format_timestamp(
+            self.stats["first_download_at"]))
+        self.last_label.setText(self._format_timestamp(
+            self.stats["last_download_at"]))
+
+    @staticmethod
+    def _format_timestamp(timestamp):
+        if not timestamp:
+            return "-"
+        try:
+            return _dt.datetime.fromtimestamp(timestamp).strftime(
+                "%Y-%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            return "-"
+
+    def _backup(self):
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "backup_settings_and_stats"):
+            parent.backup_settings_and_stats()
+
+    def _restore(self):
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "restore_settings_and_stats"):
+            if parent.restore_settings_and_stats():
+                stats = (parent._stats_snapshot()
+                         if hasattr(parent, "_stats_snapshot")
+                         else parent.user_stats)
+                self.refresh(stats)
 
 
 class WarningDialog(QDialog):
@@ -1077,6 +1174,11 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(icon_path))
         
         self.settings = load_settings()
+        stats_path = get_stats_path()
+        stats_existed = os.path.exists(stats_path)
+        self.user_stats = user_stats.load_stats(stats_path)
+        self._stats_lock = threading.Lock()
+        self._stats_task_status = {}
         
         self.tasks = []
         self.max_workers = self.settings.get("max_workers", 3)
@@ -1089,6 +1191,28 @@ class MainWindow(QMainWindow):
         
         self.setup_ui()
         self.load_tasks_from_history()
+        # Remember loaded statuses so history entries are not counted again;
+        # only status transitions observed while the app is running count.
+        self._stats_task_status = {t.uid: t.status for t in self.tasks}
+        if not stats_existed:
+            # First statistics run: include completed files already in history
+            # so the lifetime total is meaningful straight away.
+            downloads = []
+            for task in self.tasks:
+                status = task.status
+                if (
+                    status in ("Completed", "Extracted", "Extracting...",
+                               "Extract Cancelled")
+                    or status.startswith("Extract Error")
+                ):
+                    downloads.append((
+                        task.total_bytes or task.downloaded_bytes,
+                        getattr(task, "added_at", 0) or time.time(),
+                    ))
+            self.user_stats = user_stats.seed_from_completed(
+                self.user_stats, downloads)
+            # Saving also marks initialization so history is not seeded twice.
+            user_stats.save_stats(self.user_stats, stats_path)
         
         if self.settings.get("show_warning_dialog", True):
             QTimer.singleShot(100, self.show_warning_dialog)
@@ -1149,6 +1273,10 @@ class MainWindow(QMainWindow):
         settings_action = QAction("&Settings", self)
         settings_action.triggered.connect(self.open_settings_dialog)
         file_menu.addAction(settings_action)
+
+        statistics_action = QAction("&Statistics...", self)
+        statistics_action.triggered.connect(self.open_statistics_dialog)
+        file_menu.addAction(statistics_action)
 
         schedule_action = QAction("&Download Scheduler...", self)
         schedule_action.triggered.connect(self.open_queue_scheduler)
@@ -1995,6 +2123,90 @@ class MainWindow(QMainWindow):
             self.dir_input.setText(default_dir)
             self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
 
+    def _stats_snapshot(self):
+        with self._stats_lock:
+            return dict(self.user_stats)
+
+    def open_statistics_dialog(self):
+        StatisticsDialog(self._stats_snapshot(), self).exec()
+
+    def backup_settings_and_stats(self):
+        default_path = os.path.join(
+            os.path.expanduser("~"),
+            time.strftime("SilverSpoon-backup-%Y%m%d-%H%M.json"),
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Back Up Settings & Stats", default_path,
+            "JSON backup (*.json);;All files (*)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        stats = self._stats_snapshot()
+        try:
+            user_stats.write_backup(
+                path, self.settings, stats, app_version=CURRENT_VERSION)
+        except Exception as e:
+            QMessageBox.critical(
+                self, "Backup Failed", f"Could not save the backup:\n{e}")
+        else:
+            QMessageBox.information(
+                self, "Backup Saved",
+                f"Settings and statistics were saved to:\n{path}")
+
+    def restore_settings_and_stats(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Restore Backup", os.path.expanduser("~"),
+            "JSON backup (*.json);;All files (*)")
+        if not path:
+            return False
+        try:
+            restored_settings, restored_stats = user_stats.read_backup(path)
+        except Exception as e:
+            QMessageBox.critical(
+                self, "Restore Failed", f"Could not restore the backup:\n{e}")
+            return False
+        reply = QMessageBox.question(
+            self, "Restore Backup",
+            "Replace the current settings and download statistics with this backup?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+
+        new_settings = load_settings()
+        new_settings.update(restored_settings)
+        self.settings = new_settings
+        save_settings(self.settings)
+        with self._stats_lock:
+            self.user_stats = user_stats.normalize_stats(restored_stats)
+            user_stats.save_stats(self.user_stats, get_stats_path())
+        self._apply_restored_settings()
+        QMessageBox.information(
+            self, "Backup Restored",
+            "Settings and statistics restored.\n\n"
+            "Some changes such as window position may take effect after the next launch.")
+        return True
+
+    def _apply_restored_settings(self):
+        """Apply the parts of a restored backup that can change live."""
+        self.switch_theme(self.settings.get("theme", "Dark"))
+        self.max_workers = self.settings.get("max_workers", 3)
+        self.turnstile_solver.TOKEN_TIMEOUT = self.settings.get(
+            "captcha_timeout", 10)
+        self.turnstile_solver.show_window = self.settings.get(
+            "show_solver_browser", False)
+        self.dir_input.setText(self.settings.get(
+            "default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads")))
+        self.extract_checkbox.setChecked(
+            self.settings.get("extract_after_download", False))
+        if hasattr(self, "offpeak_controller"):
+            self.schedule = self.settings.get("schedule") or offpeak.default_schedule()
+            self.offpeak_controller.update(self.schedule)
+            self._refresh_schedule_indicator()
+            self._refresh_wake_task()
+        self.update_ui()
+
     # ------------------------------------------------------------------
     # Download scheduling
     # ------------------------------------------------------------------
@@ -2713,7 +2925,43 @@ class MainWindow(QMainWindow):
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
 
+        self._sync_task_stats()
         self._check_update_task_done()
+
+    def _sync_task_stats(self):
+        """Record completed downloads exactly once per completion (UI timer)."""
+        for task in self.tasks:
+            self._track_task_stats(task)
+
+    def _track_task_stats(self, task):
+        """Count a task that just reached a terminal status.
+
+        A completed download adds its full size to the lifetime statistics
+        once. Non-terminal statuses (Pending, Paused, Cancelled, ...) clear
+        the remembered state, so a later retry/redownload counts again.
+        Safe to call from the manager thread (auto-extraction) and the UI.
+        """
+        status = task.status
+        terminal = (
+            status == "Completed"
+            or status == "CAPTCHA Timeout"
+            or status.startswith("Error")
+            or status.startswith("Extract Error")
+        )
+        if not terminal:
+            with self._stats_lock:
+                self._stats_task_status.pop(task.uid, None)
+            return
+        with self._stats_lock:
+            if self._stats_task_status.get(task.uid) == status:
+                return
+            self._stats_task_status[task.uid] = status
+            if status == "Completed":
+                self.user_stats = user_stats.record_completed(
+                    self.user_stats,
+                    task.total_bytes or task.downloaded_bytes,
+                )
+                user_stats.save_stats(self.user_stats, get_stats_path())
 
     def download_manager(self):
         while True:
@@ -2775,6 +3023,9 @@ class MainWindow(QMainWindow):
                     to_extract.pop(name)
 
         for folder_name, all_folder_tasks in to_extract.items():
+            # Count completed tasks before extraction changes their status.
+            for task in all_folder_tasks:
+                self._track_task_stats(task)
             # Remove from extracted set so it can be extracted again if needed
             self.extracted_folders.discard(folder_name)
             self.extracted_folders.add(folder_name)
@@ -2807,6 +3058,10 @@ class MainWindow(QMainWindow):
                 # If ANY task in this folder is currently Extracting..., don't spawn another thread
                 if any(t.status == "Extracting..." for t in tasks_in_folder):
                     continue
+                # Count a just-finished batch before its status moves on to
+                # Extracting... (the UI timer may not have ticked yet).
+                for task in tasks_in_folder:
+                    self._track_task_stats(task)
                     
                 self.extracted_folders.add(folder_name)
                 threading.Thread(target=self.extract_folder, args=(tasks_in_folder,), daemon=True).start()

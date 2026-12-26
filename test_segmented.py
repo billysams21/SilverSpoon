@@ -203,6 +203,21 @@ def test_bandwidth_limit():
         assert _read(path) == DATA
 
 
+def test_content_range_parsers():
+    assert S.parse_content_range("bytes 0-1048575/2097152000") == (0, 1048575, 2097152000)
+    assert S.parse_content_range("bytes 100-199/*") == (100, 199, 0)
+    assert S.parse_content_range("Bytes 100-199/200") == (100, 199, 200)
+    assert S.parse_content_range(None) is None
+    assert S.parse_content_range("") is None
+    assert S.parse_content_range("bytes 0-10") is None
+    assert S.parse_content_range("items 0-10/20") is None
+    assert S.parse_content_range("bytes */200") is None
+    assert S.content_range_total("bytes 0-99/200") == 200
+    assert S.content_range_total("bytes */200") == 200
+    assert S.content_range_total("bytes 0-99/*") == 0
+    assert S.content_range_total("") == 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

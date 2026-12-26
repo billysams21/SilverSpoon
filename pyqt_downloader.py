@@ -1093,7 +1093,7 @@ class MainWindow(QMainWindow):
         if self.settings.get("show_warning_dialog", True):
             QTimer.singleShot(100, self.show_warning_dialog)
 
-        if sys.platform == "win32" and hasattr(sys, 'frozen'):
+        if hasattr(sys, 'frozen'):
             self.update_checker = UpdateCheckerThread(CURRENT_VERSION, GITHUB_REPO, get_settings_path())
             self.update_checker.update_available.connect(self.prompt_update)
             self.update_checker.check_finished.connect(self.update_last_check_time)
@@ -1721,6 +1721,16 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         
     def prompt_update(self, version, changelog, download_url):
+        can_self_update = (
+            sys.platform == "win32"
+            and hasattr(sys, "frozen")
+            and bool(download_url)
+            and download_url.lower().split("?")[0].endswith(".zip")
+        )
+        if not can_self_update:
+            self._prompt_release_page_update(version, changelog, download_url)
+            return
+
         current_exe_dir = os.path.dirname(sys.executable)
         test_file = os.path.join(current_exe_dir, ".update_test_permission")
         try:
@@ -1781,7 +1791,45 @@ class MainWindow(QMainWindow):
             task.error_message = ""
             task.cancel_flag = False
             task.pause_flag = False
-            
+
+    def _prompt_release_page_update(self, version, changelog, release_url):
+        """Show an update notice for packages that can't self-update."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Update Available: {version}")
+        dialog.setMinimumWidth(520)
+
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"<b>A new version ({version}) is available!</b>"))
+        info = QLabel(
+            "Automatic in-app installation is available in the Windows build. "
+            "Download the package for your platform from the release page."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        text_edit = QTextEdit()
+        text_edit.setReadOnly(True)
+        text_edit.setMarkdown(changelog or "No changelog provided.")
+        layout.addWidget(text_edit)
+
+        btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Open
+            | QDialogButtonBox.StandardButton.Close)
+        open_btn = btn_box.button(QDialogButtonBox.StandardButton.Open)
+        open_btn.setText("Open Releases Page")
+        close_btn = btn_box.button(QDialogButtonBox.StandardButton.Close)
+        close_btn.setText("Later")
+
+        def open_release_page():
+            if release_url:
+                QDesktopServices.openUrl(QUrl(release_url))
+            dialog.accept()
+
+        open_btn.clicked.connect(open_release_page)
+        close_btn.clicked.connect(dialog.reject)
+        layout.addWidget(btn_box)
+        dialog.exec()
+
     def _apply_downloaded_update(self, zip_path, version=None):
         # Apply an already-downloaded release zip: extract it, then hand off to a
         # batch script that swaps the app directory and restarts (same robust

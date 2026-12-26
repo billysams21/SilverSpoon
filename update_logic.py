@@ -66,7 +66,7 @@ class UpdateCheckerThread(QThread):
         
     def run(self):
         try:
-            if sys.platform != "win32" or (not hasattr(sys, "frozen") and not self.force):
+            if not hasattr(sys, "frozen") and not self.force:
                 return
                 
             now = time.time()
@@ -86,11 +86,19 @@ class UpdateCheckerThread(QThread):
             if latest_version and is_newer_version(latest_version, self.current_version):
                 assets = data.get("assets", [])
                 download_url = None
-                for asset in assets:
-                    name = asset.get("name", "")
-                    if "SilverSpoon" in name and name.endswith(".zip"):
-                        download_url = asset.get("browser_download_url")
-                        break
+                # Only the Windows build can replace itself. Everywhere else
+                # send the user to the release page with all platform assets.
+                if sys.platform == "win32":
+                    for asset in assets:
+                        name = asset.get("name", "")
+                        if "windows" in name.lower() and name.lower().endswith(".zip"):
+                            download_url = asset.get("browser_download_url")
+                            break
+                if not download_url:
+                    download_url = (
+                        data.get("html_url")
+                        or f"https://github.com/{self.repo}/releases/latest"
+                    )
                         
                 if download_url:
                     self.update_available.emit(latest_version, data.get("body", "No changelog provided."), download_url)
@@ -175,4 +183,3 @@ class UpdateDownloaderDialog(QDialog):
                     logging.debug("Failed to remove temp zip during cleanup", exc_info=True)
         finally:
             self.finished = True
-

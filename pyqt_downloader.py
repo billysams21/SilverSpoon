@@ -38,11 +38,14 @@ from PyQt6.QtWidgets import (
     QDateEdit, QRadioButton, QButtonGroup, QGroupBox
 )
 from PyQt6.QtGui import (
-    QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
+    QAction, QActionGroup, QDesktopServices, QIcon, QPixmap, QColor, QBrush,
     QKeySequence, QPalette, QPainter, QLinearGradient, QPen, QFont,
     QPainterPath
 )
-from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal, QLockFile
+from PyQt6.QtCore import (
+    Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal,
+    QLockFile, QByteArray,
+)
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 
 class LiveSpeedGraph(QWidget):
@@ -256,6 +259,62 @@ class ScheduleDot(QWidget):
         if is_dark:
             painter.setBrush(QBrush(QColor(255, 255, 255, 120)))
             painter.drawEllipse(QRectF(cx - 0.6, cy - 0.8, 1.0, 1.0))
+
+
+class ReorderableTreeWidget(QTreeWidget):
+    """Queue tree with safe internal drag-and-drop reordering.
+
+    Batch folders may only move among top-level rows, and task rows may only
+    move inside their own batch. This keeps the task-to-folder relationship
+    (and therefore save paths and extraction groups) intact.
+    """
+
+    order_changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setDropIndicatorShown(True)
+
+    def dragMoveEvent(self, event):
+        selected = self.selectedItems()
+        target = self.itemAt(event.position().toPoint())
+        if not selected:
+            event.ignore()
+            return
+
+        dragging_batches = any(item.parent() is None for item in selected)
+        if dragging_batches:
+            # Moving a folder: stay at top level and never drop onto a row.
+            if (
+                any(item.parent() is not None for item in selected)
+                or (target is not None and target.parent() is not None)
+                or self.dropIndicatorPosition()
+                == QAbstractItemView.DropIndicatorPosition.OnItem
+            ):
+                event.ignore()
+                return
+        else:
+            # Moving tasks: stay inside the same batch folder.
+            parent = selected[0].parent()
+            if (
+                parent is None
+                or any(item.parent() is not parent for item in selected)
+                or target is None
+                or target.parent() is not parent
+                or self.dropIndicatorPosition()
+                == QAbstractItemView.DropIndicatorPosition.OnItem
+            ):
+                event.ignore()
+                return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        super().dropEvent(event)
+        self.order_changed.emit()
 
 
 class ModernTaskDelegate(QStyledItemDelegate):
@@ -489,7 +548,10 @@ def load_settings():
         "column_widths": {},
         "skip_delete_confirmation": False,
         "show_warning_dialog": True,
-        "last_update_check": 0.0
+        "last_update_check": 0.0,
+        "arrange_by": "Folder",
+        "arrange_reversed": False,
+        "window_geometry": ""
     }
     settings_path = get_settings_path()
     if os.path.exists(settings_path):
@@ -757,6 +819,8 @@ class SettingsDialog(QDialog):
             "extract_after_download": self.extract_checkbox.isChecked(),
             "auto_retry_errors": self.auto_retry_checkbox.isChecked(),
             "skip_delete_confirmation": self.skip_delete_checkbox.isChecked(),
+            "arrange_by": self.current_settings.get("arrange_by", "Folder"),
+            "arrange_reversed": self.current_settings.get("arrange_reversed", False),
             "column_widths": self.current_settings.get("column_widths", {}),
             "show_warning_dialog": self.current_settings.get("show_warning_dialog", True),
             "last_update_check": self.current_settings.get("last_update_check", 0.0)
@@ -1088,7 +1152,9 @@ class MainWindow(QMainWindow):
         self.extracted_folders = set()
         
         self.setup_ui()
+        self.restore_saved_window_geometry()
         self.load_tasks_from_history()
+        self.arrange_queue()
         
         if self.settings.get("show_warning_dialog", True):
             QTimer.singleShot(100, self.show_warning_dialog)
@@ -1127,6 +1193,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._check_pending_update)
 
     def closeEvent(self, event):
+        self.remember_window_geometry()
         save_history(self.tasks)
         col_widths = {}
         for i in range(self.tree.columnCount()):
@@ -1136,6 +1203,24 @@ class MainWindow(QMainWindow):
         offpeak.allow_sleep()
         self.turnstile_solver.stop()
         event.accept()
+
+    def remember_window_geometry(self):
+        encoded = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        self.settings["window_geometry"] = encoded
+        save_settings(self.settings)
+
+    def restore_saved_window_geometry(self):
+        encoded = self.settings.get("window_geometry", "")
+        if not encoded:
+            return
+        try:
+            restored = self.restoreGeometry(
+                QByteArray.fromBase64(encoded.encode("ascii")))
+        except (TypeError, ValueError, AttributeError):
+            logging.warning("Ignored invalid saved window geometry.")
+            return
+        if not restored:
+            logging.warning("Ignored invalid saved window geometry.")
 
     def setup_ui(self):
         menu_bar = self.menuBar()
@@ -1175,6 +1260,26 @@ class MainWindow(QMainWindow):
             self.theme_dark_action.setChecked(True)
         else:
             self.theme_light_action.setChecked(True)
+
+        self.arrange_menu = view_menu.addMenu("&Arrange by")
+        self.arrange_action_group = QActionGroup(self)
+        self.arrange_action_group.setExclusive(True)
+        self.arrange_actions = {}
+        for arrange_mode in (
+            "File Name", "Folder", "Status", "Progress", "Speed", "ETA",
+            "Size",
+        ):
+            action = QAction(arrange_mode, self, checkable=True)
+            action.triggered.connect(
+                lambda checked, name=arrange_mode: self.set_arrange_mode(name)
+            )
+            self.arrange_action_group.addAction(action)
+            self.arrange_menu.addAction(action)
+            self.arrange_actions[arrange_mode] = action
+
+        current_arrange = self.settings.get("arrange_by", "Folder")
+        if current_arrange in self.arrange_actions:
+            self.arrange_actions[current_arrange].setChecked(True)
 
         help_menu = menu_bar.addMenu("&Help")
         
@@ -1330,48 +1435,61 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(top_grid, stretch=0)
 
         # 2. MAIN QUEUE TREE
-        self.tree = QTreeWidget()
+        self.tree = ReorderableTreeWidget()
         self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Filename / Folder", "Sel", "Status", "Progress", "Speed", "ETA", "Size"])
+        self.tree.setSortingEnabled(False)
+        self.tree.setHeaderLabels([
+            "Filename / Folder", "", "Status", "Progress", "Speed", "ETA",
+            "Size",
+        ])
+        self.tree.header().setSectionsClickable(True)
+        self.tree.header().sectionClicked.connect(self.handle_header_arrange)
+        self.tree.header().setToolTip(
+            "Click a heading to sort; click it again to reverse. Click the "
+            "selection-column heading to restore the original queue order.")
 
         self.tree.setItemDelegate(ProgressBarDelegate(self.tree))
-        
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+
+        # Let the filename column absorb spare window width. Keeping the last
+        # section unstretched stops Size from ballooning when the window grows.
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in range(1, 7):
+            self.tree.header().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive)
         self.tree.setColumnWidth(1, 38)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.tree.header().setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        
+        self.tree.setColumnWidth(6, 140)
+
         saved_widths = self.settings.get("column_widths", {})
         if saved_widths:
             for i in range(self.tree.columnCount()):
                 width = saved_widths.get(str(i))
                 if width:
-                    self.tree.setColumnWidth(i, width)
+                    # Older defaults persisted an oversized Size column.
+                    self.tree.setColumnWidth(i, min(width, 160) if i == 6 else width)
         else:
-            self.tree.setColumnWidth(0, 320)
             self.tree.setColumnWidth(2, 110)
             self.tree.setColumnWidth(3, 110)
             self.tree.setColumnWidth(4, 90)
             self.tree.setColumnWidth(5, 80)
-            self.tree.setColumnWidth(6, 120)
+            self.tree.setColumnWidth(6, 140)
 
         self.tree.header().moveSection(1, 0)
-        
+        self.update_arrange_indicator()
+
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self.show_tree_context_menu)
-        
+
         self.tree.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.tree.installEventFilter(self)
-        
+        self.tree.viewport().installEventFilter(self)
+
         self.tree.itemClicked.connect(self.handle_item_clicked)
         self.tree.itemSelectionChanged.connect(self.handle_item_selection_changed)
+        self.tree.order_changed.connect(self._on_tree_order_changed)
         main_layout.addWidget(self.tree, stretch=1)
 
         # 3. ACTION CONTROLS BAR
@@ -1436,6 +1554,18 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
 
     def eventFilter(self, source, event):
+        if (
+            hasattr(self, "tree")
+            and source is self.tree.viewport()
+            and event.type() == QEvent.Type.MouseButtonPress
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.tree.itemAt(event.position().toPoint()) is None
+        ):
+            # Empty-space clicks clear row highlights but never checkboxes or
+            # the downloads they represent.
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(None)
+            return True
         if source == self.text_links and event.type() == QEvent.Type.KeyPress:
             if event.matches(QKeySequence.StandardKey.Paste):
                 self.paste_from_clipboard()
@@ -1503,6 +1633,285 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def _clear_arrange_actions(self):
+        if hasattr(self, "arrange_action_group"):
+            self.arrange_action_group.setExclusive(False)
+            for action in self.arrange_actions.values():
+                action.setChecked(False)
+            self.arrange_action_group.setExclusive(True)
+
+    def set_arrange_mode(self, mode, reversed_order=False):
+        self.settings["arrange_by"] = mode
+        self.settings["arrange_reversed"] = bool(reversed_order)
+        save_settings(self.settings)
+        if mode in getattr(self, "arrange_actions", {}):
+            self.arrange_actions[mode].setChecked(True)
+        else:
+            self._clear_arrange_actions()
+        self.update_arrange_indicator()
+        self.arrange_queue()
+
+    def handle_header_arrange(self, logical_index):
+        if logical_index == 1:
+            # The blank selection-column heading restores the original
+            # insertion order instead of sorting on the checkbox column.
+            self.disable_arrangement()
+            return
+
+        current_mode = self.settings.get("arrange_by", "Folder")
+        mode = {
+            0: current_mode if current_mode in ("File Name", "Folder") else "File Name",
+            2: "Status",
+            3: "Progress",
+            4: "Speed",
+            5: "ETA",
+            6: "Size",
+        }.get(logical_index)
+        if mode:
+            reversed_order = (
+                not self.settings.get("arrange_reversed", False)
+                if current_mode == mode
+                else False
+            )
+            self.set_arrange_mode(mode, reversed_order)
+
+    def disable_arrangement(self):
+        self.settings["arrange_by"] = "None"
+        self.settings["arrange_reversed"] = False
+        save_settings(self.settings)
+        self._clear_arrange_actions()
+        self.update_arrange_indicator()
+        self.arrange_queue()
+
+    def update_arrange_indicator(self):
+        if not hasattr(self, "tree"):
+            return
+        mode = self.settings.get("arrange_by", "Folder")
+        if mode == "None":
+            self.tree.header().setSortIndicatorShown(False)
+            return
+        self.tree.header().setSortIndicatorShown(True)
+        logical_index = {
+            "File Name": 0,
+            "Folder": 0,
+            "Status": 2,
+            "Progress": 3,
+            "Speed": 4,
+            "ETA": 5,
+            "Size": 6,
+        }.get(mode, 0)
+        descending_modes = {"Progress", "Speed", "Size"}
+        is_descending = mode in descending_modes
+        if self.settings.get("arrange_reversed", False):
+            is_descending = not is_descending
+        order = (
+            Qt.SortOrder.DescendingOrder
+            if is_descending
+            else Qt.SortOrder.AscendingOrder
+        )
+        self.tree.header().setSortIndicator(logical_index, order)
+
+    @staticmethod
+    def _status_sort_key(status):
+        status_order = {
+            "Downloading": 0,
+            "Active": 0,
+            "Extracting...": 0,
+            "Starting...": 1,
+            "Solving CAPTCHA...": 2,
+            "Waiting for you to solve CAPTCHA": 2,
+            "Pending": 3,
+            "Queued": 4,
+            "Pausing...": 5,
+            "Paused": 6,
+            "Contains Errors": 7,
+            "Error": 7,
+            "CAPTCHA Timeout": 8,
+            "Completed": 9,
+            "Extracted": 10,
+            "Cancelled": 11,
+            "Extract Cancelled": 11,
+        }
+        if status.startswith("Extract Error") or status.startswith("Error"):
+            return (7, status.casefold())
+        return (status_order.get(status, 12), status.casefold())
+
+    def _task_arrange_key(self, task, mode):
+        name_key = (task.filename or "").casefold()
+        if mode == "File Name":
+            return (name_key,)
+        if mode == "Folder":
+            return ((task.folder_name or "").casefold(), name_key)
+        if mode == "Status":
+            return (*self._status_sort_key(task.status), name_key)
+        if mode == "Progress":
+            return (-float(task.progress), name_key)
+        if mode == "Speed":
+            return (-float(task.speed), name_key)
+        if mode == "ETA":
+            if task.speed > 0 and task.total_bytes > task.downloaded_bytes:
+                eta = (task.total_bytes - task.downloaded_bytes) / (
+                    task.speed * 1024 * 1024
+                )
+            else:
+                eta = float("inf")
+            return (eta, name_key)
+        if mode == "Size":
+            return (-int(task.total_bytes), name_key)
+        return (name_key,)
+
+    def _folder_arrange_key(self, folder_item, mode, item_to_task):
+        folder_tasks = [
+            item_to_task[id(folder_item.child(i))]
+            for i in range(folder_item.childCount())
+            if id(folder_item.child(i)) in item_to_task
+        ]
+        folder_name = folder_item.text(0).casefold()
+        if mode == "Folder" or not folder_tasks:
+            return (folder_name,)
+        if mode == "File Name":
+            return (min(task.filename.casefold() for task in folder_tasks), folder_name)
+        if mode == "Status":
+            return (*self._status_sort_key(folder_item.text(2)), folder_name)
+        if mode == "Progress":
+            known_size = sum(task.total_bytes for task in folder_tasks)
+            if known_size:
+                progress = sum(task.downloaded_bytes for task in folder_tasks) / known_size
+            else:
+                progress = sum(task.progress for task in folder_tasks) / len(folder_tasks) / 100
+            return (-progress, folder_name)
+        if mode == "Speed":
+            return (-sum(task.speed for task in folder_tasks), folder_name)
+        if mode == "ETA":
+            speed = sum(task.speed for task in folder_tasks)
+            remaining = sum(
+                max(0, task.total_bytes - task.downloaded_bytes)
+                for task in folder_tasks if task.total_bytes > 0
+            )
+            eta = remaining / (speed * 1024 * 1024) if speed > 0 and remaining else float("inf")
+            return (eta, folder_name)
+        if mode == "Size":
+            return (-sum(task.total_bytes for task in folder_tasks), folder_name)
+        return (folder_name,)
+
+    def arrange_queue(self):
+        """Reorder folders and their children while preserving queue grouping."""
+        if not hasattr(self, "tree"):
+            return
+        if self.tree.state() == QAbstractItemView.State.DraggingState:
+            # A timer tick must not reshape the tree mid-drag.
+            return
+        mode = self.settings.get("arrange_by", "Folder")
+        reversed_order = self.settings.get("arrange_reversed", False)
+        item_to_task = {
+            id(task.tree_item): task for task in self.tasks if task.tree_item
+        }
+        insertion_order = {
+            id(task.tree_item): index
+            for index, task in enumerate(self.tasks) if task.tree_item
+        }
+        selected_ids = {id(item) for item in self.tree.selectedItems()}
+        current_item = self.tree.currentItem()
+        current_id = id(current_item) if current_item is not None else None
+        self.tree.blockSignals(True)
+        self.tree.setUpdatesEnabled(False)
+        try:
+            folders = [
+                self.tree.topLevelItem(i)
+                for i in range(self.tree.topLevelItemCount())
+            ]
+            for folder in folders:
+                children = [folder.child(i) for i in range(folder.childCount())]
+                if mode == "None":
+                    ordered_children = sorted(
+                        children, key=lambda item: insertion_order.get(id(item), len(self.tasks))
+                    )
+                elif all(id(child) in item_to_task for child in children):
+                    ordered_children = sorted(
+                        children,
+                        key=lambda item: self._task_arrange_key(
+                            item_to_task[id(item)], mode
+                        ),
+                        reverse=reversed_order,
+                    )
+                else:
+                    ordered_children = children
+                if children != ordered_children:
+                    detached = [folder.takeChild(0) for _ in range(folder.childCount())]
+                    del detached
+                    folder.addChildren(ordered_children)
+
+            if mode == "None":
+                ordered_folders = sorted(
+                    folders,
+                    key=lambda folder: min(
+                        (
+                            insertion_order.get(id(folder.child(i)), len(self.tasks))
+                            for i in range(folder.childCount())
+                        ),
+                        default=len(self.tasks),
+                    ),
+                )
+            else:
+                ordered_folders = sorted(
+                    folders,
+                    key=lambda item: self._folder_arrange_key(
+                        item, mode, item_to_task
+                    ),
+                    reverse=reversed_order,
+                )
+            if folders != ordered_folders:
+                detached = [
+                    self.tree.takeTopLevelItem(0)
+                    for _ in range(self.tree.topLevelItemCount())
+                ]
+                del detached
+                self.tree.addTopLevelItems(ordered_folders)
+        finally:
+            # Re-select the same rows after a reorder so sorting does not throw
+            # away the user's highlight.
+            folders_after = [
+                self.tree.topLevelItem(i)
+                for i in range(self.tree.topLevelItemCount())
+            ]
+            for folder in folders_after:
+                entries = [folder] + [folder.child(i) for i in range(folder.childCount())]
+                for item in entries:
+                    if id(item) in selected_ids:
+                        item.setSelected(True)
+                    if id(item) == current_id:
+                        self.tree.setCurrentItem(item)
+            self.tree.setUpdatesEnabled(True)
+            self.tree.blockSignals(False)
+
+    def _sync_tasks_order_from_tree(self):
+        task_by_item = {
+            id(task.tree_item): task for task in self.tasks if task.tree_item
+        }
+        ordered = []
+        for i in range(self.tree.topLevelItemCount()):
+            folder = self.tree.topLevelItem(i)
+            for j in range(folder.childCount()):
+                task = task_by_item.get(id(folder.child(j)))
+                if task is not None:
+                    ordered.append(task)
+        placed = {id(task) for task in ordered}
+        ordered.extend(task for task in self.tasks if id(task) not in placed)
+        self.tasks = ordered
+
+    def _on_tree_order_changed(self):
+        self._sync_tasks_order_from_tree()
+        # A manual drag establishes the order the user wants; leave auto-sort
+        # so the next status tick cannot undo it.
+        if self.settings.get("arrange_by", "Folder") != "None":
+            self.settings["arrange_by"] = "None"
+            self.settings["arrange_reversed"] = False
+            save_settings(self.settings)
+            self._clear_arrange_actions()
+            self.update_arrange_indicator()
+        self.arrange_queue()
+        self.trigger_history_save()
 
     def get_or_create_batch_item(self, folder_name):
         for i in range(self.tree.topLevelItemCount()):
@@ -2310,25 +2719,10 @@ class MainWindow(QMainWindow):
                     task.is_selected = (state == Qt.CheckState.Checked)
                     
     def handle_item_selection_changed(self):
-        for i in range(self.tree.topLevelItemCount()):
-            top_item = self.tree.topLevelItem(i)
-            if top_item.isSelected():
-                top_item.setCheckState(1, Qt.CheckState.Checked)
-            else:
-                top_item.setCheckState(1, Qt.CheckState.Unchecked)
-
-            for j in range(top_item.childCount()):
-                child = top_item.child(j)
-                if top_item.isSelected() or child.isSelected():
-                    child.setCheckState(1, Qt.CheckState.Checked)
-                    task = next((t for t in self.tasks if t.tree_item == child), None)
-                    if task:
-                        task.is_selected = True
-                else:
-                    child.setCheckState(1, Qt.CheckState.Unchecked)
-                    task = next((t for t in self.tasks if t.tree_item == child), None)
-                    if task:
-                        task.is_selected = False
+        # Row highlighting is visual only. Which downloads are acted on is
+        # controlled by the Sel-column checkboxes, so selecting a row must
+        # never silently check or uncheck it.
+        return
 
     def get_selected_tasks(self):
         checked = [t for t in self.tasks if t.tree_item and t.tree_item.checkState(1) == Qt.CheckState.Checked]
@@ -2713,6 +3107,7 @@ class MainWindow(QMainWindow):
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
 
+        self.arrange_queue()
         self._check_update_task_done()
 
     def download_manager(self):

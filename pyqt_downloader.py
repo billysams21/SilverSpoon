@@ -458,7 +458,10 @@ from providers import (
     filename_from_content_disposition,
 )
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
-from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
+from segmented import (
+    SegmentedDownload, probe as probe_ranges, state_path as segment_state_path,
+    MIN_SEGMENT, parse_content_range, content_range_total,
+)
 
 CURRENT_VERSION = "v1.6.0"
 GITHUB_REPO = "billysams21/SilverSpoon"
@@ -3064,10 +3067,29 @@ class MainWindow(QMainWindow):
                 status = getattr(r, "status", 200) or 200
                 content_range = r.headers.get("Content-Range")
                 content_length = r.headers.get("Content-Length")
-                if status == 206 and content_range:
-                    m = re.search(r'/([0-9]+)$', content_range)
-                    task.total_bytes = int(m.group(1)) if m else 0
-                    mode = "ab"
+                if status == 206:
+                    cr = parse_content_range(content_range)
+                    if cr is None:
+                        raise IOError(
+                            "Server sent an invalid Content-Range for a resumed download: "
+                            f"{content_range!r}")
+                    start, _end, cr_total = cr
+                    if start != initial_size:
+                        if start == 0:
+                            # Server ignored the resume offset and sent the whole
+                            # file: restart cleanly instead of appending a copy.
+                            initial_size = 0
+                        else:
+                            try:
+                                os.remove(task.filepath)
+                            except OSError:
+                                pass
+                            task.downloaded_bytes = 0
+                            raise IOError(
+                                f"Server resumed at byte {start}, expected {initial_size}; "
+                                "the partial file was removed. Retry to start the download again.")
+                    task.total_bytes = cr_total or task.total_bytes
+                    mode = "wb" if initial_size == 0 else "ab"
                 else:
                     # Server ignored Range (or none asked) -> full body, restart.
                     task.total_bytes = int(content_length) if content_length else 0
@@ -3097,8 +3119,25 @@ class MainWindow(QMainWindow):
                         if dur > 0:
                             task.speed = ((task.downloaded_bytes - w0b) / dur) / (1024 * 1024)
                         if task.total_bytes > 0:
-                            task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                            task.progress = min(
+                                100.0, (task.downloaded_bytes / task.total_bytes) * 100)
 
+            actual_size = os.path.getsize(task.filepath)
+            task.downloaded_bytes = actual_size
+            if task.total_bytes > 0 and actual_size != task.total_bytes:
+                if actual_size > task.total_bytes:
+                    # More bytes than the server said: the file is corrupt
+                    # (e.g. a resume appended a duplicate copy). Start over next time.
+                    try:
+                        os.remove(task.filepath)
+                    except OSError:
+                        pass
+                    task.downloaded_bytes = 0
+                    task.progress = 0.0
+                self.trigger_history_save()
+                raise IOError(
+                    f"Downloaded file size is {actual_size} bytes but the server file is "
+                    f"{task.total_bytes} bytes.")
             task.progress = 100
             task.speed = 0
             task.status = "Completed"
@@ -3106,14 +3145,34 @@ class MainWindow(QMainWindow):
             self.trigger_history_save()
         except urllib.error.HTTPError as he:
             if he.code == 416 and initial_size > 0:
-                # Range not satisfiable -> the file is already fully downloaded.
-                task.total_bytes = initial_size
-                task.downloaded_bytes = initial_size
-                task.progress = 100
-                task.speed = 0
-                task.status = "Completed"
-                task.error_message = ""
-                self.trigger_history_save()
+                server_total = content_range_total(he.headers.get("Content-Range"))
+                if server_total and initial_size == server_total:
+                    # Range not satisfiable -> the file is already fully downloaded.
+                    task.total_bytes = initial_size
+                    task.downloaded_bytes = initial_size
+                    task.progress = 100
+                    task.speed = 0
+                    task.status = "Completed"
+                    task.error_message = ""
+                    self.trigger_history_save()
+                    return
+                if server_total and initial_size > server_total:
+                    # The partial file is larger than the whole file: it is
+                    # corrupt (duplicate bytes). Remove it so the next try is clean.
+                    try:
+                        os.remove(task.filepath)
+                    except OSError:
+                        pass
+                    task.downloaded_bytes = 0
+                    task.progress = 0.0
+                    self._update_download_failed(
+                        task, IOError(
+                            f"The partial file was {initial_size} bytes but the server file "
+                            f"is {server_total} bytes; it was removed. Retry the download."))
+                else:
+                    self._update_download_failed(
+                        task, IOError(f"Server rejected the resume range (HTTP 416); "
+                                      f"local size {initial_size} bytes."))
                 return
             self._update_download_failed(task, he)
         except Exception as e:
@@ -3351,9 +3410,8 @@ class MainWindow(QMainWindow):
                 
             with contextlib.closing(self.dl_session.get(dl_url, stream=True, headers=resume_header, cookies=getattr(task, '_dl_cookies', {}))) as r:
                 if r.status_code == 416 and initial_size > 0:
-                    content_range = r.headers.get('content-range', '')
-                    match = re.search(r'/([0-9]+)$', content_range)
-                    if match and initial_size == int(match.group(1)):
+                    server_total = content_range_total(r.headers.get('content-range', ''))
+                    if server_total and initial_size == server_total:
                         task.total_bytes = initial_size
                         task.downloaded_bytes = initial_size
                         task.progress = 100
@@ -3362,6 +3420,16 @@ class MainWindow(QMainWindow):
                         task.error_message = ""
                         self.trigger_history_save()
                         return
+                    if server_total and initial_size > server_total:
+                        try:
+                            os.remove(task.filepath)
+                        except OSError:
+                            pass
+                        task.downloaded_bytes = 0
+                        task.progress = 0.0
+                        raise IOError(
+                            f"The partial file was {initial_size} bytes but the server file "
+                            f"is {server_total} bytes; it was removed. Retry the download.")
                 if r.status_code not in (200, 206):
                     if r.status_code in (403, 503):
                         preview = r.text[:500] if hasattr(r, 'text') else "No text body"
@@ -3381,19 +3449,40 @@ class MainWindow(QMainWindow):
                     # server ignores range header, restart from beginning
                     mode = 'wb'
                     initial_size = 0
-                    
+
+                if r.status_code == 206:
+                    cr = parse_content_range(r.headers.get('content-range', ''))
+                    if cr is None:
+                        raise IOError(
+                            "Server sent an invalid Content-Range for a resumed download: "
+                            f"{r.headers.get('content-range', '')!r}")
+                    start, _end, cr_total = cr
+                    if start != initial_size:
+                        if start == 0:
+                            # Server ignored the resume offset and sent the whole
+                            # file: restart cleanly instead of appending a copy.
+                            mode = 'wb'
+                            initial_size = 0
+                        else:
+                            try:
+                                os.remove(task.filepath)
+                            except OSError:
+                                pass
+                            task.downloaded_bytes = 0
+                            raise IOError(
+                                f"Server resumed at byte {start}, expected {initial_size}; "
+                                "the partial file was removed. Retry to start the download again.")
+                    task.total_bytes = cr_total or task.total_bytes
+                else:
+                    try:
+                        length = int(r.headers.get('content-length', 0))
+                    except (TypeError, ValueError):
+                        length = 0
+                    if length > 0:
+                        task.total_bytes = length
+
                 task.downloaded_bytes = initial_size
-                if total_size == 0:
-                    content_range = r.headers.get('content-range', '')
-                    match = re.search(r'/([0-9]+)$', content_range)
-                    if match:
-                        task.total_bytes = int(match.group(1))
-                    else:
-                        try:
-                            task.total_bytes = int(r.headers.get('content-length', 0)) + initial_size
-                        except (TypeError, ValueError):
-                            task.total_bytes = 0
-                    
+
                 start_time = time.time()
                 last_time = start_time
                 bytes_since_last = 0
@@ -3445,12 +3534,30 @@ class MainWindow(QMainWindow):
                                     (task.downloaded_bytes - window_bytes) / window_duration
                                 ) / (1024 * 1024)
                             if task.total_bytes > 0:
-                                task.progress = (task.downloaded_bytes / task.total_bytes) * 100
+                                task.progress = min(
+                                    100.0, (task.downloaded_bytes / task.total_bytes) * 100)
 
                             if now - last_time > 0.5:
                                 last_time = now
                                 bytes_since_last = 0
-                
+
+                actual_size = os.path.getsize(task.filepath)
+                task.downloaded_bytes = actual_size
+                if task.total_bytes > 0 and actual_size != task.total_bytes:
+                    if actual_size > task.total_bytes:
+                        # More bytes than the server said: the file is corrupt
+                        # (e.g. a resume appended a duplicate copy). Start over next time.
+                        try:
+                            os.remove(task.filepath)
+                        except OSError:
+                            pass
+                        task.downloaded_bytes = 0
+                        task.progress = 0.0
+                    self.trigger_history_save()
+                    raise IOError(
+                        f"Downloaded file size is {actual_size} bytes but the server file is "
+                        f"{task.total_bytes} bytes.")
+
                 task.progress = 100
                 task.speed = 0
                 task.status = "Completed"

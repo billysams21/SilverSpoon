@@ -51,6 +51,24 @@ def probe(url, headers=None, timeout=30):
             return 0, False
 
 
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
+
+
+def parse_content_range(value):
+    """(start, end, total) from a Content-Range header; total is 0 for '*'.
+    Returns None when the header is missing or malformed."""
+    m = _CONTENT_RANGE_RE.match((value or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), (0 if m.group(3) == "*" else int(m.group(3)))
+
+
+def content_range_total(value):
+    """Total size from a normal Content-Range or a 416's `bytes */total`."""
+    m = re.search(r"/\s*(\d+)\s*$", (value or "").strip())
+    return int(m.group(1)) if m else 0
+
+
 def _make_sparse(f):
     """Mark an open file sparse on Windows (no-op elsewhere, or where the
     filesystem can't, e.g. FAT/exFAT). Other OSes leave holes on their own."""

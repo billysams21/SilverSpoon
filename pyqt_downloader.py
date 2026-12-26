@@ -35,7 +35,8 @@ from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QFormLayout, QSpinBox, QDialogButtonBox,
     QMessageBox, QInputDialog, QSplashScreen, QMenu, QStyledItemDelegate,
     QComboBox, QFrame, QGridLayout, QProgressBar, QSizePolicy,
-    QDateEdit, QRadioButton, QButtonGroup, QGroupBox
+    QDateEdit, QRadioButton, QButtonGroup, QGroupBox,
+    QSystemTrayIcon, QTabWidget
 )
 from PyQt6.QtGui import (
     QAction, QDesktopServices, QIcon, QPixmap, QColor, QBrush, 
@@ -462,6 +463,8 @@ from segmented import SegmentedDownload, probe as probe_ranges, state_path as se
 
 CURRENT_VERSION = "v1.6.0"
 GITHUB_REPO = "billysams21/SilverSpoon"
+APP_NAME = "SilverSpoon"
+APP_DISPLAY_NAME = f"{APP_NAME} {CURRENT_VERSION}"
 
 def get_settings_path():
     return os.path.expanduser("~/.silverspoon_settings.json")
@@ -489,7 +492,10 @@ def load_settings():
         "column_widths": {},
         "skip_delete_confirmation": False,
         "show_warning_dialog": True,
-        "last_update_check": 0.0
+        "last_update_check": 0.0,
+        "start_with_windows": False,
+        "close_to_tray": False,
+        "desktop_notifications": True,
     }
     settings_path = get_settings_path()
     if os.path.exists(settings_path):
@@ -511,6 +517,77 @@ def save_settings(settings):
             json.dump(settings, f, indent=4)
     except Exception as e:
         logging.error("Failed to save settings: %s", e)
+
+AUTO_SHUTDOWN_WORK_STATUSES = {
+    "Pending", "Starting...", "Solving CAPTCHA...",
+    "Waiting for you to solve CAPTCHA", "Downloading", "Pausing...",
+    "Extracting...",
+}
+
+
+def is_auto_shutdown_terminal(status):
+    """Return whether a queue item has no work left to perform."""
+    return (
+        status in {
+            "Completed", "Extracted", "Extract Cancelled", "Cancelled",
+            "Error", "CAPTCHA Timeout",
+        }
+        or status.startswith("Error")
+        or status.startswith("Extract Error")
+    )
+
+
+def auto_shutdown_command(platform_name=None):
+    """Build the platform command used after the queue finishes."""
+    platform_name = platform_name or sys.platform
+    if platform_name == "win32":
+        return [
+            "shutdown.exe", "/s", "/t", "60", "/c",
+            f"{APP_DISPLAY_NAME} finished the download queue.",
+        ]
+    if platform_name == "darwin":
+        return [
+            "osascript", "-e",
+            'tell application "System Events" to shut down',
+        ]
+    return ["shutdown", "-h", "+1"]
+
+
+def get_windows_startup_command():
+    """Return the per-user Windows startup command for this installation."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+
+
+def set_start_with_windows(enabled):
+    """Add or remove the app from the current user's Windows Run key."""
+    if sys.platform != "win32":
+        return (not enabled), "Start with Windows is only available on Windows."
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        )
+        try:
+            if enabled:
+                winreg.SetValueEx(
+                    key, APP_NAME, 0, winreg.REG_SZ,
+                    get_windows_startup_command(),
+                )
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+        finally:
+            winreg.CloseKey(key)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
 
 def apply_theme(app, theme_name):
     if theme_name == "Dark":
@@ -629,19 +706,60 @@ class SettingsDialog(QDialog):
     def __init__(self, current_settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(400)
-        
+        self.setMinimumWidth(480)
+
         self.current_settings = current_settings
-        
-        layout = QFormLayout(self)
-        
+
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+
+        general_tab = QWidget()
+        general_layout = QFormLayout(general_tab)
+        self.tabs.addTab(general_tab, "General")
+
+        downloads_tab = QWidget()
+        downloads_layout = QFormLayout(downloads_tab)
+        self.tabs.addTab(downloads_tab, "Downloads")
+
+        # General: lifecycle, notifications and interface options.
         # Application Theme
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(["Dark", "Light"])
         current_theme = self.current_settings.get("theme", "Dark")
         self.theme_combo.setCurrentText(current_theme)
-        layout.addRow("Application Theme:", self.theme_combo)
-        
+        general_layout.addRow("Application Theme:", self.theme_combo)
+
+        self.start_with_windows_checkbox = QCheckBox()
+        self.start_with_windows_checkbox.setChecked(
+            bool(self.current_settings.get("start_with_windows", False))
+            if sys.platform == "win32" else False
+        )
+        self.start_with_windows_checkbox.setEnabled(sys.platform == "win32")
+        if sys.platform != "win32":
+            self.start_with_windows_checkbox.setToolTip(
+                "Start with Windows is only available on Windows.")
+        general_layout.addRow("Start with Windows:", self.start_with_windows_checkbox)
+
+        self.close_to_tray_checkbox = QCheckBox()
+        self.close_to_tray_checkbox.setChecked(
+            bool(self.current_settings.get("close_to_tray", False)))
+        general_layout.addRow(
+            "Minimize to system tray when closing:", self.close_to_tray_checkbox)
+
+        self.desktop_notifications_checkbox = QCheckBox()
+        self.desktop_notifications_checkbox.setChecked(
+            bool(self.current_settings.get("desktop_notifications", True)))
+        general_layout.addRow(
+            "Enable Desktop Notifications:", self.desktop_notifications_checkbox)
+
+        # Skip Delete Confirmation Option
+        self.skip_delete_checkbox = QCheckBox()
+        self.skip_delete_checkbox.setChecked(
+            bool(self.current_settings.get("skip_delete_confirmation", False)))
+        general_layout.addRow("Skip delete confirmation:", self.skip_delete_checkbox)
+
+        # Downloads: paths, concurrency and host preferences.
         # Save Directory
         dir_layout = QHBoxLayout()
         default_dir = self.current_settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
@@ -650,13 +768,13 @@ class SettingsDialog(QDialog):
         browse_btn.clicked.connect(self.browse_dir)
         dir_layout.addWidget(self.dir_input)
         dir_layout.addWidget(browse_btn)
-        layout.addRow("Default Save Directory:", dir_layout)
-        
+        downloads_layout.addRow("Default Save Directory:", dir_layout)
+
         # Max Workers
         self.workers_spinbox = QSpinBox()
         self.workers_spinbox.setRange(1, 10)
         self.workers_spinbox.setValue(self.current_settings.get("max_workers", 3))
-        layout.addRow("Max Concurrent Downloads:", self.workers_spinbox)
+        downloads_layout.addRow("Max Concurrent Downloads:", self.workers_spinbox)
 
         # Connections per download (segmented direct downloads; 1 = off)
         self.connections_spinbox = QSpinBox()
@@ -665,22 +783,22 @@ class SettingsDialog(QDialog):
         self.connections_spinbox.setToolTip(
             "Parallel connections per file for direct links (FileKeeper and other "
             "plain download links). 1 turns multi-connection downloads off.")
-        layout.addRow("Connections per Download:", self.connections_spinbox)
-        
+        downloads_layout.addRow("Connections per Download:", self.connections_spinbox)
+
         # Bandwidth Limit
         self.bandwidth_spinbox = QSpinBox()
         self.bandwidth_spinbox.setRange(0, 1000) # 0 means unlimited
         self.bandwidth_spinbox.setSuffix(" MB/s")
         self.bandwidth_spinbox.setSpecialValueText("Unlimited")
         self.bandwidth_spinbox.setValue(self.current_settings.get("bandwidth_limit", 0))
-        layout.addRow("Global Bandwidth Limit:", self.bandwidth_spinbox)
-        
+        downloads_layout.addRow("Global Bandwidth Limit:", self.bandwidth_spinbox)
+
         # CAPTCHA Timeout
         self.captcha_spinbox = QSpinBox()
         self.captcha_spinbox.setRange(5, 120)
         self.captcha_spinbox.setSuffix(" seconds")
         self.captcha_spinbox.setValue(self.current_settings.get("captcha_timeout", 10))
-        layout.addRow("CAPTCHA Solve Timeout:", self.captcha_spinbox)
+        downloads_layout.addRow("CAPTCHA Solve Timeout:", self.captcha_spinbox)
 
         # The CAPTCHA browser runs off-screen unless asked to show it
         self.show_solver_checkbox = QCheckBox()
@@ -688,30 +806,28 @@ class SettingsDialog(QDialog):
         self.show_solver_checkbox.setToolTip(
             "Show the browser window that solves Cloudflare checks for FuckingFast and "
             "DataNodes. Off: it runs off-screen. Applies the next time it starts.")
-        layout.addRow("Show the CAPTCHA browser window:", self.show_solver_checkbox)
-        
+        downloads_layout.addRow("Show the CAPTCHA browser window:", self.show_solver_checkbox)
+
         # Extract Option
         self.extract_checkbox = QCheckBox()
         self.extract_checkbox.setChecked(self.current_settings.get("extract_after_download", False))
-        layout.addRow("Extract after download by default:", self.extract_checkbox)
-        
+        downloads_layout.addRow(
+            "Extract after download by default:", self.extract_checkbox)
+
         # Auto-retry Errors Option
         self.auto_retry_checkbox = QCheckBox()
         self.auto_retry_checkbox.setChecked(self.current_settings.get("auto_retry_errors", False))
-        layout.addRow("Automatically retry failed downloads (up to 3 times):", self.auto_retry_checkbox)
-        
-        # Skip Delete Confirmation Option
-        self.skip_delete_checkbox = QCheckBox()
-        self.skip_delete_checkbox.setChecked(self.current_settings.get("skip_delete_confirmation", False))
-        layout.addRow("Skip delete confirmation:", self.skip_delete_checkbox)
-        
+        downloads_layout.addRow(
+            "Automatically retry failed downloads (up to 3 times):",
+            self.auto_retry_checkbox)
+
         # Buttons
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         self.reset_btn = button_box.addButton("Reset Defaults", QDialogButtonBox.ButtonRole.ResetRole)
         self.reset_btn.clicked.connect(self.reset_to_defaults)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
-        layout.addRow(button_box)
+        layout.addWidget(button_box)
 
     def browse_dir(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Save Directory", self.dir_input.text())
@@ -740,6 +856,9 @@ class SettingsDialog(QDialog):
             self.extract_checkbox.setChecked(False)
             self.auto_retry_checkbox.setChecked(False)
             self.skip_delete_checkbox.setChecked(False)
+            self.start_with_windows_checkbox.setChecked(False)
+            self.close_to_tray_checkbox.setChecked(False)
+            self.desktop_notifications_checkbox.setChecked(True)
             
             # Reset background invisible settings as well
             self.current_settings["column_widths"] = {}
@@ -757,6 +876,12 @@ class SettingsDialog(QDialog):
             "extract_after_download": self.extract_checkbox.isChecked(),
             "auto_retry_errors": self.auto_retry_checkbox.isChecked(),
             "skip_delete_confirmation": self.skip_delete_checkbox.isChecked(),
+            "start_with_windows": (
+                self.start_with_windows_checkbox.isChecked()
+                if sys.platform == "win32" else False
+            ),
+            "close_to_tray": self.close_to_tray_checkbox.isChecked(),
+            "desktop_notifications": self.desktop_notifications_checkbox.isChecked(),
             "column_widths": self.current_settings.get("column_widths", {}),
             "show_warning_dialog": self.current_settings.get("show_warning_dialog", True),
             "last_update_check": self.current_settings.get("last_update_check", 0.0)
@@ -1061,6 +1186,9 @@ class MainWindow(QMainWindow):
     # Emitted from the connectivity-probe thread once a window-open probe
     # succeeds; carries `now` and is handled on the GUI thread.
     _offpeak_open_ready = pyqtSignal(object)
+    # Emitted when a download result should raise a desktop notification:
+    # (title, message, is_error). Delivered on the GUI thread.
+    _desktop_notification_requested = pyqtSignal(str, str, bool)
 
     def __init__(self):
         super().__init__()
@@ -1086,9 +1214,19 @@ class MainWindow(QMainWindow):
         self.dl_session = curl_requests.Session(impersonate="chrome")
         self.is_all_selected = False
         self.extracted_folders = set()
-        
+        self._force_exit = False
+        self._tray_notice_shown = False
+        self._auto_shutdown_armed = False
+        self._auto_shutdown_triggered = False
+        self._auto_shutdown_pending_uids = set()
+        self._notified_task_status = {}
+        self._notification_lock = threading.Lock()
+        self._desktop_notification_requested.connect(self._show_desktop_notification)
+
         self.setup_ui()
+        self.setup_tray_icon()
         self.load_tasks_from_history()
+        self._notified_task_status = {t.uid: t.status for t in self.tasks}
         
         if self.settings.get("show_warning_dialog", True):
             QTimer.singleShot(100, self.show_warning_dialog)
@@ -1127,6 +1265,24 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._check_pending_update)
 
     def closeEvent(self, event):
+        if (
+            not self._force_exit
+            and self.settings.get("close_to_tray", False)
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            event.ignore()
+            self.hide()
+            self.tray_icon.show()
+            if not self._tray_notice_shown:
+                self.tray_icon.showMessage(
+                    f"{APP_NAME} is still running",
+                    "Downloads will continue in the system tray.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3000,
+                )
+                self._tray_notice_shown = True
+            return
+
         save_history(self.tasks)
         col_widths = {}
         for i in range(self.tree.columnCount()):
@@ -1136,6 +1292,102 @@ class MainWindow(QMainWindow):
         offpeak.allow_sleep()
         self.turnstile_solver.stop()
         event.accept()
+
+    def setup_tray_icon(self):
+        self.tray_icon = QSystemTrayIcon(self.windowIcon(), self)
+        tray_menu = QMenu(self)
+        show_action = tray_menu.addAction(f"Show {APP_NAME}")
+        show_action.triggered.connect(self.restore_from_tray)
+        tray_menu.addSeparator()
+        exit_action = tray_menu.addAction("Exit")
+        exit_action.triggered.connect(self.exit_application)
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.setToolTip(APP_DISPLAY_NAME)
+        self.tray_icon.activated.connect(self.handle_tray_activation)
+        if (
+            self.settings.get("close_to_tray", False)
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            self.tray_icon.show()
+
+    def restore_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def handle_tray_activation(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.restore_from_tray()
+
+    def _show_desktop_notification(self, title, message, is_error):
+        if not self.settings.get("desktop_notifications", True):
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._show_linux_notification(title, message, is_error)
+            return
+
+        keep_tray_visible = self.settings.get("close_to_tray", False)
+        self.tray_icon.show()
+        icon = (
+            QSystemTrayIcon.MessageIcon.Critical
+            if is_error
+            else QSystemTrayIcon.MessageIcon.Information
+        )
+        self.tray_icon.showMessage(title, message, icon, 5000)
+        if not keep_tray_visible:
+            QTimer.singleShot(6000, self._hide_notification_only_tray_icon)
+
+    def _show_linux_notification(self, title, message, is_error):
+        """Fallback for Linux desktops that do not expose a system tray."""
+        if not sys.platform.startswith("linux"):
+            return
+        notify_send = shutil.which("notify-send")
+        if not notify_send:
+            return
+        cmd = [notify_send, "--app-name", APP_NAME]
+        if is_error:
+            cmd.append("--urgency=critical")
+        cmd.extend([title, message])
+        try:
+            subprocess.Popen(cmd, close_fds=True)
+        except Exception:
+            logging.debug("Desktop notification fallback failed", exc_info=True)
+
+    def _hide_notification_only_tray_icon(self):
+        if not self.settings.get("close_to_tray", False) and self.isVisible():
+            self.tray_icon.hide()
+
+    def _notify_download_result(self, task):
+        if not self.settings.get("desktop_notifications", True):
+            return
+        if task.status == "Completed":
+            self._desktop_notification_requested.emit(
+                "Download Completed",
+                f"{task.filename} finished downloading.",
+                False,
+            )
+        elif (
+            task.status == "CAPTCHA Timeout"
+            or task.status.startswith("Error")
+            or task.status.startswith("Extract Error")
+        ):
+            details = task.error_message or "The download could not be completed."
+            self._desktop_notification_requested.emit(
+                "Download Failed",
+                f"{task.filename}\n{details}",
+                True,
+            )
+
+    def exit_application(self):
+        self._force_exit = True
+        self.tray_icon.hide()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def setup_ui(self):
         menu_bar = self.menuBar()
@@ -1157,7 +1409,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
 
         exit_action = QAction("&Exit", self)
-        exit_action.triggered.connect(self.close)
+        exit_action.triggered.connect(self.exit_application)
         file_menu.addAction(exit_action)
 
         view_menu = menu_bar.addMenu("&View")
@@ -1420,7 +1672,14 @@ class MainWindow(QMainWindow):
         self.extract_checkbox = QCheckBox("Auto-Extract")
         self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
         action_layout.addWidget(self.extract_checkbox)
-        
+
+        self.auto_shutdown_checkbox = QCheckBox("Auto Shutdown")
+        self.auto_shutdown_checkbox.setToolTip(
+            "Shut down the computer once every download in the queue finishes.")
+        self.auto_shutdown_checkbox.toggled.connect(
+            self.handle_auto_shutdown_toggle)
+        action_layout.addWidget(self.auto_shutdown_checkbox)
+
         clear_btn = QPushButton("Clear Done")
         clear_btn.clicked.connect(self.clear_finished)
         action_layout.addWidget(clear_btn)
@@ -1781,6 +2040,7 @@ class MainWindow(QMainWindow):
             task.error_message = ""
             task.cancel_flag = False
             task.pause_flag = False
+            self.watch_for_auto_shutdown(task)
             
     def _apply_downloaded_update(self, zip_path, version=None):
         # Apply an already-downloaded release zip: extract it, then hand off to a
@@ -1982,9 +2242,22 @@ class MainWindow(QMainWindow):
     def open_settings_dialog(self):
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec():
+            updated_settings = dialog.get_updated_settings()
+            old_startup = self.settings.get("start_with_windows", False)
+            new_startup = updated_settings.get("start_with_windows", False)
+            if sys.platform == "win32" and (old_startup != new_startup or new_startup):
+                startup_ok, startup_error = set_start_with_windows(new_startup)
+                if not startup_ok:
+                    updated_settings["start_with_windows"] = old_startup
+                    QMessageBox.warning(
+                        self,
+                        "Start with Windows",
+                        f"{APP_NAME} could not update the Windows startup setting.\n\n"
+                        f"{startup_error}"
+                    )
             # Merge (not replace) so keys the dialog doesn't manage — e.g. the
             # off-peak "schedule" — are preserved.
-            self.settings.update(dialog.get_updated_settings())
+            self.settings.update(updated_settings)
             save_settings(self.settings)
             self.switch_theme(self.settings.get("theme", "Dark"))
             self.max_workers = self.settings.get("max_workers", 3)
@@ -1994,6 +2267,19 @@ class MainWindow(QMainWindow):
             default_dir = self.settings.get("default_save_dir", os.path.join(os.path.expanduser("~"), "Downloads"))
             self.dir_input.setText(default_dir)
             self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
+
+            tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+            if self.settings.get("close_to_tray", False) and tray_available:
+                self.tray_icon.show()
+            else:
+                self.tray_icon.hide()
+            if self.settings.get("close_to_tray", False) and not tray_available:
+                QMessageBox.information(
+                    self,
+                    "System Tray Unavailable",
+                    "This desktop does not provide a system tray, so SilverSpoon "
+                    "will still exit when the window is closed."
+                )
 
     # ------------------------------------------------------------------
     # Download scheduling
@@ -2144,6 +2430,7 @@ class MainWindow(QMainWindow):
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                self.watch_for_auto_shutdown(task)
                 started += 1
         logging.info("Download window opened; queued %d task(s).", started)
 
@@ -2357,6 +2644,7 @@ class MainWindow(QMainWindow):
                 task.error_message = ""
                 task.cancel_flag = False
                 task.pause_flag = False
+                self.watch_for_auto_shutdown(task)
 
     def pause_selected(self):
         for task in self.get_selected_tasks():
@@ -2383,6 +2671,7 @@ class MainWindow(QMainWindow):
                 task.cancel_flag = False
                 task.pause_flag = False
                 task.retry_count = 0
+                self.watch_for_auto_shutdown(task)
 
     def force_redownload_selected(self):
         tasks_to_redownload = self.get_selected_tasks()
@@ -2436,6 +2725,7 @@ class MainWindow(QMainWindow):
             task.total_bytes = 0
             task.error_message = ""
             task.status = "Pending"
+            self.watch_for_auto_shutdown(task)
             # A fresh download of an update asks again when it completes.
             task.install_handled = False
             self.extracted_folders.discard(task.folder_name)
@@ -2713,7 +3003,128 @@ class MainWindow(QMainWindow):
             batch_item.setData(0, Qt.ItemDataRole.UserRole, prog)
             batch_item.setData(1, Qt.ItemDataRole.UserRole, batch_status)
 
+        self._sync_task_notifications()
+        self.check_auto_shutdown()
         self._check_update_task_done()
+
+    def _sync_task_notifications(self):
+        """Notify once when a task reaches a completed or failed state."""
+        for task in self.tasks:
+            self._notify_task_if_new(task)
+
+    def _notify_task_if_new(self, task):
+        status = task.status
+        terminal = (
+            status == "Completed"
+            or status == "CAPTCHA Timeout"
+            or status.startswith("Error")
+            or status.startswith("Extract Error")
+        )
+        if not terminal:
+            with self._notification_lock:
+                self._notified_task_status.pop(task.uid, None)
+            return
+        with self._notification_lock:
+            if self._notified_task_status.get(task.uid) == status:
+                return
+            self._notified_task_status[task.uid] = status
+        self._notify_download_result(task)
+
+    def handle_auto_shutdown_toggle(self, checked):
+        """Arm a fresh shutdown cycle without reacting to completed history."""
+        self._auto_shutdown_armed = False
+        self._auto_shutdown_triggered = False
+        self._auto_shutdown_pending_uids.clear()
+        if checked:
+            self._show_desktop_notification(
+                "Auto Shutdown",
+                "The computer will shut down when the queue finishes.",
+                False,
+            )
+
+    def watch_for_auto_shutdown(self, task):
+        """Include explicitly started work even if it finishes between UI ticks."""
+        if self.auto_shutdown_checkbox.isChecked():
+            self._auto_shutdown_pending_uids.add(task.uid)
+            self._auto_shutdown_armed = True
+
+    def check_auto_shutdown(self):
+        """Schedule shutdown once an armed queue has completely settled."""
+        if (
+            not self.auto_shutdown_checkbox.isChecked()
+            or self._auto_shutdown_triggered
+        ):
+            return
+
+        for task in self.tasks:
+            if task.status in AUTO_SHUTDOWN_WORK_STATUSES:
+                self._auto_shutdown_pending_uids.add(task.uid)
+
+        if self._auto_shutdown_pending_uids:
+            self._auto_shutdown_armed = True
+
+        watched_tasks = [
+            task for task in self.tasks
+            if task.uid in self._auto_shutdown_pending_uids
+        ]
+        if not self._auto_shutdown_armed or not watched_tasks:
+            return
+
+        # Paused work is intentionally not terminal: resuming it should remain
+        # part of the same shutdown cycle.
+        if not all(is_auto_shutdown_terminal(task.status) for task in watched_tasks):
+            return
+
+        # Extraction runs once per second in the manager. Do not shut down in
+        # the brief interval after a batch completes but before extraction
+        # starts. A batch with a failed download is not extractable and must
+        # not hold shutdown open forever.
+        if self.extract_checkbox.isChecked():
+            folders = {}
+            for task in self.tasks:
+                folders.setdefault(task.folder_name, []).append(task)
+            extraction_states = {"Completed", "Extracted", "Extracting..."}
+            for folder_name, folder_tasks in folders.items():
+                if folder_name in self.extracted_folders:
+                    continue
+                if any(getattr(task, "is_update", False) for task in folder_tasks):
+                    continue
+                if (
+                    all(task.status in extraction_states for task in folder_tasks)
+                    and any(task.status == "Completed" for task in folder_tasks)
+                ):
+                    return
+
+        self.request_system_shutdown()
+
+    def request_system_shutdown(self):
+        self._auto_shutdown_triggered = True
+        try:
+            kwargs = {"close_fds": True}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+            subprocess.Popen(auto_shutdown_command(), **kwargs)
+
+            # One-shot: uncheck without resetting the triggered guard while
+            # update_ui is still running.
+            self.auto_shutdown_checkbox.blockSignals(True)
+            self.auto_shutdown_checkbox.setChecked(False)
+            self.auto_shutdown_checkbox.blockSignals(False)
+            self._show_desktop_notification(
+                "Auto Shutdown",
+                "Queue finished - system shutdown has been requested.",
+                False,
+            )
+        except Exception as e:
+            logging.error("Failed to schedule automatic shutdown: %s", e)
+            self._auto_shutdown_triggered = False
+            self.auto_shutdown_checkbox.setChecked(False)
+            QMessageBox.critical(
+                self,
+                "Auto Shutdown Failed",
+                "The system shutdown could not be scheduled:\n"
+                f"{format_error_message(e)}"
+            )
 
     def download_manager(self):
         while True:
@@ -2807,7 +3218,12 @@ class MainWindow(QMainWindow):
                 # If ANY task in this folder is currently Extracting..., don't spawn another thread
                 if any(t.status == "Extracting..." for t in tasks_in_folder):
                     continue
-                    
+
+                # Make sure a just-finished batch notifies before its status
+                # moves on to Extracting... (the UI timer may not have ticked).
+                for task in tasks_in_folder:
+                    self._notify_task_if_new(task)
+
                 self.extracted_folders.add(folder_name)
                 threading.Thread(target=self.extract_folder, args=(tasks_in_folder,), daemon=True).start()
 

@@ -458,6 +458,7 @@ from providers import (
     filename_from_content_disposition,
 )
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
+from segmented import response_size, resume_complete, verify_size
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.6.0"
@@ -3062,17 +3063,11 @@ class MainWindow(QMainWindow):
         try:
             with contextlib.closing(urllib.request.urlopen(req, timeout=30)) as r:
                 status = getattr(r, "status", 200) or 200
-                content_range = r.headers.get("Content-Range")
-                content_length = r.headers.get("Content-Length")
-                if status == 206 and content_range:
-                    m = re.search(r'/([0-9]+)$', content_range)
-                    task.total_bytes = int(m.group(1)) if m else 0
-                    mode = "ab"
-                else:
-                    # Server ignored Range (or none asked) -> full body, restart.
-                    task.total_bytes = int(content_length) if content_length else 0
+                task.total_bytes = response_size(status, r.headers, initial_size)
+                if status == 200:
+                    # Full response, including when the server ignored Range.
                     initial_size = 0
-                    mode = "wb"
+                mode = "ab" if initial_size else "wb"
                 task.downloaded_bytes = initial_size
 
                 now = time.time()
@@ -3099,14 +3094,14 @@ class MainWindow(QMainWindow):
                         if task.total_bytes > 0:
                             task.progress = (task.downloaded_bytes / task.total_bytes) * 100
 
+            task.downloaded_bytes = verify_size(task.filepath, task.total_bytes)
             task.progress = 100
             task.speed = 0
             task.status = "Completed"
             task.error_message = ""
             self.trigger_history_save()
         except urllib.error.HTTPError as he:
-            if he.code == 416 and initial_size > 0:
-                # Range not satisfiable -> the file is already fully downloaded.
+            if he.code == 416 and resume_complete(he.headers, initial_size):
                 task.total_bytes = initial_size
                 task.downloaded_bytes = initial_size
                 task.progress = 100
@@ -3321,7 +3316,7 @@ class MainWindow(QMainWindow):
             if os.path.exists(task.filepath):
                 initial_size = os.path.getsize(task.filepath)
                 
-            headers = {}
+            headers = {"Accept-Encoding": "identity"}
             if getattr(task, '_dl_user_agent', None):
                 headers['User-Agent'] = task._dl_user_agent
                 
@@ -3351,9 +3346,7 @@ class MainWindow(QMainWindow):
                 
             with contextlib.closing(self.dl_session.get(dl_url, stream=True, headers=resume_header, cookies=getattr(task, '_dl_cookies', {}))) as r:
                 if r.status_code == 416 and initial_size > 0:
-                    content_range = r.headers.get('content-range', '')
-                    match = re.search(r'/([0-9]+)$', content_range)
-                    if match and initial_size == int(match.group(1)):
+                    if resume_complete(r.headers, initial_size):
                         task.total_bytes = initial_size
                         task.downloaded_bytes = initial_size
                         task.progress = 100
@@ -3377,23 +3370,12 @@ class MainWindow(QMainWindow):
                         task.error_message = f"Download request failed. Server returned HTTP {r.status_code}."
                     return
                     
-                if r.status_code == 200 and initial_size > 0:
-                    # server ignores range header, restart from beginning
-                    mode = 'wb'
+                task.total_bytes = response_size(r.status_code, r.headers, initial_size, total_size)
+                if r.status_code == 200:
+                    mode = "wb"
                     initial_size = 0
-                    
                 task.downloaded_bytes = initial_size
-                if total_size == 0:
-                    content_range = r.headers.get('content-range', '')
-                    match = re.search(r'/([0-9]+)$', content_range)
-                    if match:
-                        task.total_bytes = int(match.group(1))
-                    else:
-                        try:
-                            task.total_bytes = int(r.headers.get('content-length', 0)) + initial_size
-                        except (TypeError, ValueError):
-                            task.total_bytes = 0
-                    
+
                 start_time = time.time()
                 last_time = start_time
                 bytes_since_last = 0
@@ -3451,6 +3433,7 @@ class MainWindow(QMainWindow):
                                 last_time = now
                                 bytes_since_last = 0
                 
+                task.downloaded_bytes = verify_size(task.filepath, task.total_bytes)
                 task.progress = 100
                 task.speed = 0
                 task.status = "Completed"

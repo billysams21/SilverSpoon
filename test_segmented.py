@@ -203,6 +203,34 @@ def test_bandwidth_limit():
         assert _read(path) == DATA
 
 
+def test_single_connection_responses():
+    from segmented import response_size, resume_complete, verify_size
+    assert resume_complete({"content-range": "bytes */3"}, 3)
+    assert not resume_complete({"content-range": "bytes */2"}, 3)
+    assert not resume_complete({}, 3)
+    assert not resume_complete({"content-range": "bytes 0-2/3"}, 3)
+    assert response_size(200, {"content-length": "8"}, 3) == 8
+    assert response_size(206, {"content-range": "bytes 3-7/8"}, 3) == 8
+    for value in ("", "bytes 2-7/8", "bytes 3-4/8", "bytes 6-3/4"):
+        try:
+            response_size(206, {"content-range": value}, 3)
+        except IOError:
+            continue
+        raise AssertionError(value)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "partial")
+        with open(path, "wb") as stream:
+            stream.write(b"abc")
+        assert verify_size(path, 3) == 3
+        for expected in (2, 4):
+            try:
+                verify_size(path, expected)
+            except IOError:
+                continue
+            raise AssertionError(expected)
+        assert os.path.getsize(path) == 3
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -2,7 +2,9 @@
 
 nodriver is optional for this test, so stub it when it is not installed.
 """
+import asyncio
 import os
+from unittest.mock import AsyncMock, patch
 import sys
 import types
 
@@ -40,6 +42,30 @@ def test_transient_browser_errors_are_detected():
     ):
         assert not cf_turnstile._is_transient_browser_error(
             RuntimeError(message)), message
+
+
+def test_retry_once_and_stop_on_non_transient_failure():
+    async def check():
+        for responses, calls, closes in (
+            ([RuntimeError("Tab crashed"), "ok"], 2, 1),
+            ([RuntimeError("Tab crashed"), RuntimeError("Target closed")], 2, 2),
+            ([RuntimeError("CAPTCHA Timeout")], 1, 1),
+        ):
+            solver = cf_turnstile.TurnstileSolver()
+            solver._browser_lock = asyncio.Lock()
+            solver._resolve_direct_link_async = AsyncMock(side_effect=responses)
+            solver._close_browser = AsyncMock()
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                try:
+                    result = await solver._resolve_with_cleanup("https://example.invalid/file")
+                except RuntimeError as exc:
+                    assert exc is responses[-1]
+                else:
+                    assert result == "ok" and responses[-1] == "ok"
+            assert solver._resolve_direct_link_async.await_count == calls
+            assert solver._close_browser.await_count == closes
+
+    asyncio.run(check())
 
 
 if __name__ == "__main__":

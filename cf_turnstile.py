@@ -703,7 +703,7 @@ class TurnstileSolver:
                 logger.warning(
                     "TurnstileSolver: browser disconnected while resolving "
                     "(%s); starting a fresh browser and retrying (%s/%s)",
-                    exc, attempt + 1, self.RESOLVE_TRIES,
+                    type(exc).__name__, attempt + 1, self.RESOLVE_TRIES,
                 )
                 await asyncio.sleep(1)
         raise last_error

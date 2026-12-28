@@ -88,7 +88,7 @@ class UpdateCheckerThread(QThread):
                 download_url = None
                 # Only the Windows build can replace itself. Everywhere else
                 # send the user to the release page with all platform assets.
-                if sys.platform == "win32":
+                if sys.platform == "win32" and hasattr(sys, "frozen"):
                     for asset in assets:
                         name = asset.get("name", "")
                         if "windows" in name.lower() and name.lower().endswith(".zip"):

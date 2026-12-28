@@ -43,6 +43,7 @@ from PyQt6.QtGui import (
     QPainterPath
 )
 from PyQt6.QtCore import Qt, QTimer, QUrl, QEvent, QRectF, QSize, QPointF, QDate, pyqtSignal, QLockFile
+from download_totals import DownloadTotals, format_size
 from theme_styles import DARK_THEME_QSS, LIGHT_THEME_QSS
 
 class LiveSpeedGraph(QWidget):
@@ -1079,6 +1080,7 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         
         self.tasks = []
+        self.download_totals = DownloadTotals(os.path.expanduser("~/.silverspoon_stats.json"))
         self.max_workers = self.settings.get("max_workers", 3)
         captcha_timeout = self.settings.get("captcha_timeout", 10)
         self.turnstile_solver = TurnstileSolver(
@@ -1153,6 +1155,10 @@ class MainWindow(QMainWindow):
         schedule_action = QAction("&Download Scheduler...", self)
         schedule_action.triggered.connect(self.open_queue_scheduler)
         file_menu.addAction(schedule_action)
+
+        totals_action = QAction("Download S&tatistics...", self)
+        totals_action.triggered.connect(self.show_download_totals)
+        file_menu.addAction(totals_action)
 
         file_menu.addSeparator()
 
@@ -1978,6 +1984,35 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self._apply_downloaded_update(zip_path, version)
         # If No, keep pending_update so it asks again next open.
+
+    def show_download_totals(self):
+        count, size, saved = self.download_totals.snapshot()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Download Statistics")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(14)
+        title = QLabel("Lifetime downloads")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        totals = QFormLayout()
+        totals.addRow("Completed files", QLabel(f"{count:,}"))
+        totals.addRow("Total size", QLabel(format_size(size)))
+        layout.addLayout(totals)
+        note = QLabel("Each completed download counts its full file size. "
+                      "Clearing the queue keeps these totals.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        if not saved:
+            layout.addWidget(QLabel("Could not read or save totals. They may be incomplete."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(370, dialog.sizeHint().height())
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_settings_dialog(self):
         dialog = SettingsDialog(self.settings, self)
@@ -3103,6 +3138,8 @@ class MainWindow(QMainWindow):
             task.speed = 0
             task.status = "Completed"
             task.error_message = ""
+            if not task.is_update:
+                self.download_totals.record(task.downloaded_bytes)
             self.trigger_history_save()
         except urllib.error.HTTPError as he:
             if he.code == 416 and initial_size > 0:
@@ -3205,6 +3242,8 @@ class MainWindow(QMainWindow):
         task.progress = 100
         task.status = "Completed"
         task.error_message = ""
+        if not task.is_update:
+            self.download_totals.record(total)
         self.trigger_history_save()
         return True
 
@@ -3455,6 +3494,8 @@ class MainWindow(QMainWindow):
                 task.speed = 0
                 task.status = "Completed"
                 task.error_message = ""
+                if not task.is_update:
+                    self.download_totals.record(task.downloaded_bytes)
                 self.trigger_history_save()
                 
         except Exception as e:

@@ -32,6 +32,7 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 * **Skips Finished Work:** Auto-extract skips batches whose files are already on disk with the right sizes, and **Extract Now** asks before overwriting an extracted batch.
 
 **Queue & Workflow**
+* **Download Statistics:** Open **File → Download Statistics** for the number and total size of files completed since tracking started. Resumed files count once at full size. Redownloading a file counts again. Clearing the queue keeps the totals. App updates and earlier history are excluded.
 * **Grouped Batch Folders:** Downloads are grouped into collapsible batch folders with aggregated progress, speed and ETA. A folder name is suggested so main parts and optional files land together.
 * **Smart Clipboard & Import:** Paste text or rich HTML (e.g. a copied table) and SilverSpoon extracts the links, or import a `.txt` list.
 * **Download Scheduler:** Download automatically during an off-peak window (weekly or one-off), with optional Windows wake timers and sleep prevention.

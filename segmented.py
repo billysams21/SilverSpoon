@@ -315,3 +315,33 @@ class SegmentedDownload:
         if os.path.getsize(self.path) != self.total:
             raise IOError(f"downloaded file is {os.path.getsize(self.path)} bytes, expected {self.total}")
         return True
+
+
+def resume_complete(headers, local_size):
+    """A 416 alone doesn't mean a partial file is complete."""
+    value = (headers.get("content-range") or headers.get("Content-Range", "")) if headers else ""
+    match = re.fullmatch(r"bytes\s+\*/([0-9]+)", value.strip(), re.I)
+    return bool(match and local_size > 0 and int(match[1]) == local_size)
+
+
+def response_size(status, headers, offset, known_size=0):
+    """Validate an open-ended range before writing. GET takes precedence over HEAD."""
+    if status == 200:
+        length = headers.get("content-length") or headers.get("Content-Length")
+        return int(length) if length else known_size
+    value = headers.get("content-range") or headers.get("Content-Range", "")
+    match = re.fullmatch(r"bytes\s+([0-9]+)-([0-9]+)/([0-9]+|\*)", value.strip(), re.I)
+    if status != 206 or not match:
+        raise IOError(f"Invalid HTTP {status} response at byte {offset}")
+    start, end = int(match[1]), int(match[2])
+    total = int(match[3]) if match[3] != "*" else known_size
+    if start != offset or end < start or (match[3] != "*" and total == 0) or (total and end + 1 != total):
+        raise IOError(f"Unexpected range {start}-{end} at byte {offset}")
+    return total or end + 1
+
+
+def verify_size(path, expected):
+    actual = os.path.getsize(path)
+    if expected and actual != expected:
+        raise IOError(f"Downloaded {actual} bytes, expected {expected}")
+    return actual

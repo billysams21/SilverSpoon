@@ -1057,6 +1057,9 @@ def save_history(tasks):
     except Exception as e:
         logging.error("Failed to save history: %s", e)
 
+BATCH_PATH_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
 class MainWindow(QMainWindow):
     # Emitted from the connectivity-probe thread once a window-open probe
     # succeeds; carries `now` and is handled on the GUI thread.
@@ -1504,15 +1507,24 @@ class MainWindow(QMainWindow):
         menu.addAction("Delete", self.delete_selected)
         menu.exec(self.tree.viewport().mapToGlobal(position))
 
-    def get_or_create_batch_item(self, folder_name):
+    def get_or_create_batch_item(self, folder_name, directory):
+        # A queue can contain e.g. Downloads/Photos and Backup/Photos.
+        # Only expand the labels to full paths when names would collide.
+        matches = []
         for i in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(i)
-            if item.text(0) == folder_name:
+            path = item.data(0, BATCH_PATH_ROLE)
+            if path == directory:
                 return item
+            if os.path.basename(path) == os.path.basename(directory):
+                matches.append(item)
 
+        for item in matches:
+            item.setText(0, item.data(0, BATCH_PATH_ROLE))
         batch_item = QTreeWidgetItem(self.tree)
         batch_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-        batch_item.setText(0, folder_name)
+        batch_item.setData(0, BATCH_PATH_ROLE, directory)
+        batch_item.setText(0, directory if matches else folder_name)
         batch_item.setCheckState(1, Qt.CheckState.Unchecked)
         batch_item.setExpanded(True)
         return batch_item
@@ -1546,7 +1558,7 @@ class MainWindow(QMainWindow):
         QMetaObject.invokeMethod(self._history_save_timer, "start", Qt.ConnectionType.QueuedConnection, Q_ARG(int, 500))
 
     def add_task_to_ui(self, task):
-        batch_item = self.get_or_create_batch_item(task.folder_name)
+        batch_item = self.get_or_create_batch_item(task.folder_name, task.save_dir)
         
         child_item = QTreeWidgetItem(batch_item)
         child_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -1617,14 +1629,14 @@ class MainWindow(QMainWindow):
         for task in loaded_tasks:
             self.add_task_to_ui(task)
             if task.status == "Extracted":
-                self.extracted_folders.add(task.folder_name)
+                self.extracted_folders.add(task.save_dir)
             elif task.status == "Extracting...":
                 task.status = "Completed"
 
         # Collapse batches that are already completed on app startup
         for i in range(self.tree.topLevelItemCount()):
             batch_item = self.tree.topLevelItem(i)
-            folder_tasks = [t for t in self.tasks if t.folder_name == batch_item.text(0)]
+            folder_tasks = [t for t in self.tasks if t.save_dir == batch_item.data(0, BATCH_PATH_ROLE)]
             if folder_tasks and all(t.status in ("Completed", "Extracted", "Extract Cancelled") for t in folder_tasks):
                 batch_item.setExpanded(False)
             else:
@@ -2438,7 +2450,7 @@ class MainWindow(QMainWindow):
             task.status = "Pending"
             # A fresh download of an update asks again when it completes.
             task.install_handled = False
-            self.extracted_folders.discard(task.folder_name)
+            self.extracted_folders.discard(task.save_dir)
             redownloaded += 1
 
         if skipped or failed or redownloaded == 0:
@@ -2643,7 +2655,8 @@ class MainWindow(QMainWindow):
                         # Estimate total size for UI based on largest known file
                         ext = os.path.splitext(task.filename)[1].lower()
                         if ext in ('.rar', '.zip'):
-                            largest_known = max([getattr(x, 'total_bytes', 0) for x in self.tasks if x.folder_name == batch_item.text(0)] + [0])
+                            largest_known = max((x.total_bytes for x in self.tasks
+                                                 if x.save_dir == task.save_dir), default=0)
                             total_size += largest_known
                             
                     total_speed += getattr(task, 'speed', 0.0)
@@ -2745,18 +2758,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Selection", "Select one or more tasks to extract.")
             return
             
-        # Group tasks by folder name to extract batch-by-batch
-        folders = {}
-        for task in selected_tasks:
-            if task.folder_name not in folders:
-                folders[task.folder_name] = []
-            folders[task.folder_name].append(task)
-            
+        # Group tasks by destination to extract batch-by-batch
         to_extract = {}
-        for folder_name, tasks_in_folder in folders.items():
+        for save_dir in dict.fromkeys(task.save_dir for task in selected_tasks):
+            tasks_in_folder = [t for t in self.tasks if t.save_dir == save_dir]
             if any(t.status == "Extracting..." for t in tasks_in_folder):
                 continue
-            to_extract[folder_name] = [t for t in self.tasks if t.folder_name == folder_name]
+            to_extract[save_dir] = tasks_in_folder
 
         # Re-extracting overwrites what's on disk, so confirm it first.
         already = [name for name, folder_tasks in to_extract.items() if self._already_extracted(folder_tasks)]
@@ -2774,10 +2782,9 @@ class MainWindow(QMainWindow):
                 for name in already:
                     to_extract.pop(name)
 
-        for folder_name, all_folder_tasks in to_extract.items():
-            # Remove from extracted set so it can be extracted again if needed
-            self.extracted_folders.discard(folder_name)
-            self.extracted_folders.add(folder_name)
+        for save_dir, all_folder_tasks in to_extract.items():
+            # Prevent a concurrent automatic extraction while the worker starts.
+            self.extracted_folders.add(save_dir)
 
             # An explicit "Extract Now" always extracts, even over existing files.
             threading.Thread(target=self.extract_folder, args=(all_folder_tasks, True), daemon=True).start()
@@ -2786,12 +2793,10 @@ class MainWindow(QMainWindow):
         # Group tasks by folder
         folders = {}
         for task in self.tasks:
-            if task.folder_name not in folders:
-                folders[task.folder_name] = []
-            folders[task.folder_name].append(task)
+            folders.setdefault(task.save_dir, []).append(task)
             
-        for folder_name, tasks_in_folder in folders.items():
-            if folder_name in self.extracted_folders:
+        for save_dir, tasks_in_folder in folders.items():
+            if save_dir in self.extracted_folders:
                 continue
 
             # Never auto-extract an app-update download.
@@ -2801,14 +2806,14 @@ class MainWindow(QMainWindow):
             valid_extraction_statuses = {"Completed", "Extracted", "Extracting..."}
             if tasks_in_folder and all(t.status in valid_extraction_statuses for t in tasks_in_folder):
                 if all(t.status == "Extracted" for t in tasks_in_folder):
-                    self.extracted_folders.add(folder_name)
+                    self.extracted_folders.add(save_dir)
                     continue
                     
                 # If ANY task in this folder is currently Extracting..., don't spawn another thread
                 if any(t.status == "Extracting..." for t in tasks_in_folder):
                     continue
                     
-                self.extracted_folders.add(folder_name)
+                self.extracted_folders.add(save_dir)
                 threading.Thread(target=self.extract_folder, args=(tasks_in_folder,), daemon=True).start()
 
     @staticmethod
@@ -2895,7 +2900,6 @@ class MainWindow(QMainWindow):
 
     def extract_folder(self, tasks_in_folder, force=False):
         save_dir = tasks_in_folder[0].save_dir
-        folder_name = tasks_in_folder[0].folder_name
 
         for t in tasks_in_folder:
             t.status = "Extracting..."
@@ -2912,8 +2916,7 @@ class MainWindow(QMainWindow):
                 for t in tasks_in_folder:
                     t.status = "Extract Error (No File)"
                     t.error_message = f"No archive file was found in {save_dir}."
-                if folder_name in self.extracted_folders:
-                    self.extracted_folders.remove(folder_name)
+                self.extracted_folders.discard(save_dir)
                 return
 
             extractor_type, base_cmd, seven_zip = self._find_extractor()
@@ -2921,8 +2924,7 @@ class MainWindow(QMainWindow):
                 for t in tasks_in_folder:
                     t.status = "Extract Error (No extractor found)"
                     t.error_message = "No supported extractor was found. Install 7-Zip or WinRAR, then retry extraction."
-                if folder_name in self.extracted_folders:
-                    self.extracted_folders.remove(folder_name)
+                self.extracted_folders.discard(save_dir)
                 return
 
             listings = [list_archive(seven_zip, vol) if seven_zip else None for vol in vols_to_extract]
@@ -2988,16 +2990,14 @@ class MainWindow(QMainWindow):
             for t in tasks_in_folder:
                 t.status = "Extract Error (Corrupt?)"
                 t.error_message = f"Extractor failed with exit code {e.returncode}. The archive may be corrupt, incomplete, or password-protected."
-            if folder_name in self.extracted_folders:
-                self.extracted_folders.remove(folder_name)
+            self.extracted_folders.discard(save_dir)
             self.trigger_history_save()
         except Exception as e:
             logging.error(f"Extraction error: {e}", exc_info=True)
             for t in tasks_in_folder:
                 t.status = f"Extract Error"
                 t.error_message = f"Extraction failed: {format_error_message(e)}"
-            if folder_name in self.extracted_folders:
-                self.extracted_folders.remove(folder_name)
+            self.extracted_folders.discard(save_dir)
             self.trigger_history_save()
 
     def get_direct_link(self, task):

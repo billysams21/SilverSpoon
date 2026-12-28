@@ -457,6 +457,7 @@ from providers import (
     filename_from_link, RESOLVER_HOSTS, download_resolved_directly,
     filename_from_content_disposition,
 )
+from archive_parts import check_parts
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
@@ -1490,6 +1491,7 @@ class MainWindow(QMainWindow):
         menu.addAction("[P] Pause", self.pause_selected)
         menu.addAction("[C] Cancel", self.cancel_selected)
         menu.addSeparator()
+        menu.addAction("Check Archive Parts", self.check_archive_parts)
         menu.addAction("Extract Now", self.manual_extract_selected)
         menu.addAction("Open Folder", self.open_selected_folder)
         if any(t.is_update and t.status == "Completed" for t in self.get_selected_tasks()):
@@ -2739,6 +2741,45 @@ class MainWindow(QMainWindow):
                 
             time.sleep(1)
             
+    def check_archive_parts(self):
+        # Selecting one file checks its whole destination, including queued parts.
+        directories = {t.save_dir for t in self.get_selected_tasks() if not t.is_update}
+        reports = check_parts((t.save_dir, t.filename) for t in self.tasks
+                              if t.save_dir in directories and not t.is_update)
+        if not reports:
+            QMessageBox.information(self, "Check Archive Parts",
+                                    "Select a batch with numbered files such as "
+                                    "name.part01.rar, name.7z.001 or name.zip.001.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Check Archive Parts")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        problems = any(issues for _, issues in reports)
+        title = QLabel("Check these part numbers" if problems else "No gaps found")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        details = QTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText("\n\n".join(
+            name + "\n" + ("\n".join(issues) if issues else "No gaps found")
+            for name, issues in reports))
+        layout.addWidget(details)
+        note = QLabel("Checks all queued filenames in the selected folders. "
+                      "It cannot tell if the last part is missing or if a file is damaged.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(540, 260)
+        dialog.exec()
+        dialog.deleteLater()
+
     def manual_extract_selected(self):
         selected_tasks = self.get_selected_tasks()
         if not selected_tasks:

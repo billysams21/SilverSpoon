@@ -27,6 +27,7 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 * **Self-Healing:** A failed resolution closes the browser instead of reusing a broken one, so it never re-spawns endlessly.
 
 **Extraction**
+* **Check Archive Parts:** Right-click a file or batch to check all queued names in the selected folders for missing or repeated numbers in `.part01.rar`, `.7z.001`, `.zip.001` and `.rar.001` sets. The check works before downloading. Filenames alone cannot reveal a missing final part or verify file contents.
 * **Auto-Extract:** Tick **Auto-Extract** and each finished batch is extracted with the bundled 7-Zip on Windows, or `7z`/`7zz` on Linux and macOS.
 * **Progress & Cancel:** A progress bar shows extraction progress for each task and batch; **Cancel** stops it, and **Extract Now** resumes later.
 * **Skips Finished Work:** Auto-extract skips batches whose files are already on disk with the right sizes, and **Extract Now** asks before overwriting an extracted batch.

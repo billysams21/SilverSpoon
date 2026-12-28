@@ -5,6 +5,7 @@ import threading
 import re
 import subprocess
 import json
+import queue_history
 import logging
 import logging.handlers
 import tempfile
@@ -1037,23 +1038,11 @@ def get_history_path():
     return os.path.expanduser("~/.silverspoon_history.json")
 
 def load_history():
-    history_path = get_history_path()
-    tasks = []
-    if os.path.exists(history_path):
-        try:
-            with open(history_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                for item_data in data:
-                    tasks.append(DownloadTask.from_dict(item_data))
-        except Exception:
-            pass
-    return tasks
+    return queue_history.read_tasks(get_history_path(), DownloadTask.from_dict)
 
 def save_history(tasks):
-    history_path = get_history_path()
     try:
-        with open(history_path, 'w', encoding='utf-8') as f:
-            json.dump([t.to_dict() for t in tasks], f, indent=4)
+        queue_history.write_tasks(get_history_path(), tasks)
     except Exception as e:
         logging.error("Failed to save history: %s", e)
 

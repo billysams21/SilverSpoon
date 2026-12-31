@@ -458,6 +458,7 @@ from providers import (
     filename_from_content_disposition,
 )
 from extraction import list_archive, is_extracted, run_with_progress, ExtractionCancelled
+from stepwise import StepRunner, find_unrar
 from segmented import SegmentedDownload, probe as probe_ranges, state_path as segment_state_path, MIN_SEGMENT
 
 CURRENT_VERSION = "v1.6.0"
@@ -483,6 +484,7 @@ def load_settings():
         "max_workers": 3,
         "max_connections": 4,
         "extract_after_download": False,
+        "extract_delete_each": False,
         "auto_retry_errors": False,
         "captcha_timeout": 10,
         "show_solver_browser": False,
@@ -989,6 +991,10 @@ class DownloadTask:
         # when the extractor doesn't report one. Not persisted.
         self.extract_progress = None
 
+        # Downloaded in "Extract & Delete One by One" mode, so its archive is
+        # deleted once extracted.
+        self.stepwise = False
+
     def to_dict(self):
         return {
             "uid": self.uid,
@@ -1003,7 +1009,8 @@ class DownloadTask:
             "is_update": self.is_update,
             "update_version": self.update_version,
             "install_handled": self.install_handled,
-            "filename": self.filename
+            "filename": self.filename,
+            "stepwise": self.stepwise
         }
         
     @classmethod
@@ -1027,6 +1034,7 @@ class DownloadTask:
         task.is_update = data.get("is_update", False)
         task.update_version = data.get("update_version")
         task.install_handled = data.get("install_handled", False)
+        task.stepwise = data.get("stepwise", False)
         # A name taken from the server (links like bzzhr.to/<id> carry none).
         if data.get("filename") and data["filename"] != task.filename:
             task.filename = data["filename"]
@@ -1086,6 +1094,12 @@ class MainWindow(QMainWindow):
         self.dl_session = curl_requests.Session(impersonate="chrome")
         self.is_all_selected = False
         self.extracted_folders = set()
+        self.step_runner = StepRunner(
+            tools=lambda: (find_unrar(), self._find_extractor()[2]),
+            save=self.trigger_history_save,
+            auto_retry=lambda: self.settings.get("auto_retry_errors", False))
+        # Read by the manager thread, which must not touch widgets.
+        self.step_mode = bool(self.settings.get("extract_delete_each", False))
         
         self.setup_ui()
         self.load_tasks_from_history()
@@ -1127,6 +1141,22 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._check_pending_update)
 
     def closeEvent(self, event):
+        open_sets = self.step_runner.open_sets()
+        if open_sets:
+            shown = "\n".join(f"  • {name}" for name in open_sets)
+            reply = QMessageBox.warning(
+                self, "Extraction in Progress",
+                f"These split archives are partly extracted:\n\n{shown}\n\n"
+                "The parts extracted so far have been deleted, and extraction can't continue "
+                "after closing. You would have to download these sets again from part 1.\n\n"
+                "Pausing is safe as long as SilverSpoon stays open. Close anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        self.step_mode = False
+        self.step_runner.close()
         save_history(self.tasks)
         col_widths = {}
         for i in range(self.tree.columnCount()):
@@ -1420,6 +1450,14 @@ class MainWindow(QMainWindow):
         self.extract_checkbox = QCheckBox("Auto-Extract")
         self.extract_checkbox.setChecked(self.settings.get("extract_after_download", False))
         action_layout.addWidget(self.extract_checkbox)
+
+        self.step_checkbox = QCheckBox("Extract && Delete One by One")
+        self.step_checkbox.setToolTip(
+            "Download one link, extract it, delete the archive, then start the next link.\n"
+            "Works with .rar and .zip files and with split sets (.part1.rar, .part2.rar, ...).")
+        self.step_checkbox.setChecked(self.step_mode)
+        self.step_checkbox.toggled.connect(self.set_step_mode)
+        action_layout.addWidget(self.step_checkbox)
         
         clear_btn = QPushButton("Clear Done")
         clear_btn.clicked.connect(self.clear_finished)
@@ -1537,6 +1575,26 @@ class MainWindow(QMainWindow):
                 subprocess.Popen(['xdg-open', folder_path])
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not open folder:\n{e}")
+
+    def set_step_mode(self, enabled):
+        self.step_mode = enabled
+        self.settings["extract_delete_each"] = enabled
+        save_settings(self.settings)
+        if enabled and not find_unrar():
+            QMessageBox.warning(
+                self, "unrar Not Found",
+                "Split archives (.part1.rar, .part2.rar, ...) need unrar for this mode.\n\n"
+                "macOS: brew install --cask rar\nLinux: install the unrar package\n"
+                "Windows: install WinRAR")
+
+    def _step_mode_active(self):
+        """Stays on until split sets already begun are finished, even if the
+        box is unticked: their first parts are gone."""
+        return self.step_mode or bool(self.step_runner.sessions)
+
+    def _download_slots(self):
+        """How many downloads share the bandwidth limit."""
+        return 1 if self._step_mode_active() else self.settings.get("max_workers", 3)
 
     def trigger_history_save(self):
         if not hasattr(self, '_history_save_timer'):
@@ -2439,6 +2497,7 @@ class MainWindow(QMainWindow):
             # A fresh download of an update asks again when it completes.
             task.install_handled = False
             self.extracted_folders.discard(task.folder_name)
+            self.step_runner.restart(task)
             redownloaded += 1
 
         if skipped or failed or redownloaded == 0:
@@ -2512,6 +2571,7 @@ class MainWindow(QMainWindow):
             if task in self.tasks:
                 self.tasks.remove(task)
                 
+        self.step_runner.drop_missing(self.tasks)
         self.trigger_history_save()
                 
     def clear_finished(self):
@@ -2575,7 +2635,7 @@ class MainWindow(QMainWindow):
                 task.tree_item.setText(0, task.filename)
             task.tree_item.setText(2, task.status)
             # Apply word wrap to the tooltip text to avoid very long horizontal lines
-            if "Error" in task.status and task.error_message:
+            if ("Error" in task.status or task.status in ("Pending", "Extracted")) and task.error_message:
                 import textwrap
                 wrapped_text = "\n".join(textwrap.wrap(task.error_message, width=60))
                 task.tree_item.setToolTip(2, wrapped_text)
@@ -2717,6 +2777,16 @@ class MainWindow(QMainWindow):
 
     def download_manager(self):
         while True:
+            if self._step_mode_active():
+                try:
+                    self._run_step()
+                except Exception:
+                    logging.exception("One-by-one queue step failed")
+                if self.extract_checkbox.isChecked():
+                    self.check_extraction()
+                time.sleep(1)
+                continue
+
             # CAPTCHA resolution belongs to the same worker slot as the actual
             # transfer. Otherwise each resolving task stops counting as active
             # and the manager can exceed the configured concurrency limit.
@@ -2739,6 +2809,32 @@ class MainWindow(QMainWindow):
                 
             time.sleep(1)
             
+    def _run_step(self):
+        """One-by-one mode: start the next download or extraction, if idle."""
+        action = self.step_runner.next_action(self.tasks)
+        if not action:
+            return
+        kind, task = action
+        if kind == "extract":
+            task.cancel_flag = False
+            task.extract_progress = None
+            task.status = "Extracting..."
+            target = self.step_runner.extract
+        else:
+            task.stepwise = True
+            task.error_message = ""
+            task.status = "Starting..."
+            target = self.download_worker
+        threading.Thread(target=target, args=(task,), daemon=True).start()
+
+    def _handled_one_by_one(self, tasks_in_folder):
+        """True if one-by-one mode looks after this folder's archives, or has
+        already deleted some, so whole-folder extraction must leave it alone."""
+        if self._step_mode_active() and any(StepRunner.handles(t) for t in tasks_in_folder):
+            return True
+        return any(t.stepwise and t.status == "Extracted" and not os.path.exists(t.filepath)
+                   for t in tasks_in_folder)
+
     def manual_extract_selected(self):
         selected_tasks = self.get_selected_tasks()
         if not selected_tasks:
@@ -2753,10 +2849,22 @@ class MainWindow(QMainWindow):
             folders[task.folder_name].append(task)
             
         to_extract = {}
+        one_by_one = []
         for folder_name, tasks_in_folder in folders.items():
             if any(t.status == "Extracting..." for t in tasks_in_folder):
                 continue
-            to_extract[folder_name] = [t for t in self.tasks if t.folder_name == folder_name]
+            folder_tasks = [t for t in self.tasks if t.folder_name == folder_name]
+            if self._handled_one_by_one(folder_tasks):
+                one_by_one.append(folder_name)
+                continue
+            to_extract[folder_name] = folder_tasks
+
+        if one_by_one:
+            QMessageBox.information(
+                self, "Extract Now",
+                "These batches are extracted one file at a time, and their archives are deleted "
+                "afterwards, so there is nothing to extract here:\n\n"
+                + "\n".join(f"  • {name}" for name in one_by_one))
 
         # Re-extracting overwrites what's on disk, so confirm it first.
         already = [name for name, folder_tasks in to_extract.items() if self._already_extracted(folder_tasks)]
@@ -2792,6 +2900,9 @@ class MainWindow(QMainWindow):
             
         for folder_name, tasks_in_folder in folders.items():
             if folder_name in self.extracted_folders:
+                continue
+
+            if self._handled_one_by_one(tasks_in_folder):
                 continue
 
             # Never auto-extract an app-update download.
@@ -3183,7 +3294,7 @@ class MainWindow(QMainWindow):
 
         # Same per-download share of the global limit as the curl transport.
         limit_mb_s = self.settings.get("bandwidth_limit", 0)
-        max_workers = self.settings.get("max_workers", 3)
+        max_workers = self._download_slots()
         bytes_per_second = (limit_mb_s * 1024 * 1024) / max_workers if limit_mb_s > 0 and max_workers > 0 else 0
 
         try:
@@ -3403,7 +3514,7 @@ class MainWindow(QMainWindow):
                 
                 with open(task.filepath, mode) as f:
                     limit_mb_s = self.settings.get("bandwidth_limit", 0)
-                    max_workers = self.settings.get("max_workers", 3)
+                    max_workers = self._download_slots()
                     
                     limit_bytes_s = 0
                     if limit_mb_s > 0 and max_workers > 0:

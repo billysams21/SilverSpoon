@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### New Features
+* **Extract & Delete One by One**: Downloads one link, extracts it, deletes the archive, then starts the next. Split RAR sets are extracted part by part with `unrar`, and each part is checked for damage before it is used.
+
 ## [v1.6.0] - 2026-10-17
 
 ### New Features

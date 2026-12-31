@@ -30,6 +30,7 @@ A Python bulk downloader for file hosts used by FitGirl Repacks, SteamRIP and si
 * **Auto-Extract:** Tick **Auto-Extract** and each finished batch is extracted with the bundled 7-Zip on Windows, or `7z`/`7zz` on Linux and macOS.
 * **Progress & Cancel:** A progress bar shows extraction progress for each task and batch; **Cancel** stops it, and **Extract Now** resumes later.
 * **Skips Finished Work:** Auto-extract skips batches whose files are already on disk with the right sizes, and **Extract Now** asks before overwriting an extracted batch.
+* **Extract & Delete One by One:** Tick this box to download one link, extract it, delete the archive, and only then start the next link. Split sets (`.part1.rar`, `.part2.rar`...) work too, so only one part is on disk at a time, but they need `unrar` (macOS: `brew install --cask rar`; Windows: install WinRAR). Keep the app open until a split set finishes: closing it partway means downloading that set again. Password-protected archives aren't supported in this mode.
 
 **Queue & Workflow**
 * **Grouped Batch Folders:** Downloads are grouped into collapsible batch folders with aggregated progress, speed and ETA. A folder name is suggested so main parts and optional files land together.
